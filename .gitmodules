@@ -7,3 +7,9 @@
 [submodule "third-party/bimg"]
 	path = third-party/bimg
 	url = https://github.com/bkaradzic/bimg
+[submodule "third-party/skia-world/depot_tools"]
+	path = third-party/skia-world/depot_tools
+	url = https://chromium.googlesource.com/chromium/tools/depot_tools
+[submodule "third-party/skia-world/skia"]
+	path = third-party/skia-world/skia
+	url = https://skia.googlesource.com/skia
