@@ -17,12 +17,12 @@
 //     from the display's type, before GSK picks a renderer.
 //
 // Frame transfer (renderer -> window), GPU to GPU, no CPU copy:
-//   The game renders offscreen: bgfx (Vulkan backend, headless) draws the
-//   scene into a texture that is exactly the window's device-pixel size
-//   (re-created on resize). Each frame its memory is exported as a dma-buf
-//   (bgfx::getTextureDmaBuf — it waits for the GPU, so the fd always refers
-//   to a completed frame) and handed here (uiWindowSetFrameImage, same
-//   thread as the render callback). This layer imports the dma-buf into the
+//   The game renders offscreen: Skia (headless Vulkan) draws the scene into
+//   an image that is exactly the window's device-pixel size (re-created on
+//   resize). Each frame its memory is exported as a dma-buf (the present
+//   path waits for the GPU, so the fd always refers to a completed frame)
+//   and handed here (uiWindowSetFrameImage, same thread as the render
+//   callback). This layer imports the dma-buf into the
 //   GL area's *natural* GLES2 context (C1, created by GDK) with
 //   eglCreateImage(EGL_LINUX_DMA_BUF_EXT, DRM_FORMAT_ABGR8888, ...) +
 //   glEGLImageTargetTexture2DOES on a persistent texture name, and blits it
@@ -41,8 +41,8 @@
 //      the texture re-targeted.
 //   2. Destroy the previous frame's EGLImage (it owns the dma-buf fd; the
 //      driver closes it on destruction).
-//   3. driver(w, h, dt) — the frontend: game update, scene render (bgfx,
-//      Vulkan, offscreen), bgfx::frame(), getTextureDmaBuf,
+//   3. driver(w, h, dt) — the frontend: game update, scene render (Skia,
+//      Vulkan, offscreen), flush+submit, dma-buf export,
 //      uiWindowSetFrameImage (the new frame's dma-buf lands in the slot).
 //   4. Consume the slot: import the dma-buf into the scene texture
 //      (eglCreateImageKHR + glEGLImageTargetTexture2DOES). On import
@@ -86,6 +86,7 @@ static GtkWidget* s_area = nullptr;
 static GtkWidget* s_header = nullptr;
 static GtkEventController* s_keyCtrl = nullptr;
 static GtkEventController* s_focusCtrl = nullptr;
+static GdkFrameClock* s_frameClock = nullptr;
 static UiWindow s_uiWindow = {UI_NWH_DEFAULT, nullptr};
 static std::mutex s_keyMutex;
 // Key state changes: (logical key, 1 = pressed / 0 = released).
@@ -411,8 +412,8 @@ static gboolean onRender(GtkGLArea* area, GdkGLContext* context, gpointer user) 
         s_gl.currentImage = EGL_NO_IMAGE;
     }
 
-    // 3) Drive the game: update + render the scene (bgfx, Vulkan,
-    //    offscreen) + bgfx::frame() + getTextureDmaBuf +
+    // 3) Drive the game: update + render the scene (Skia, Vulkan,
+    //    offscreen) + flush+submit + dma-buf export +
     //    uiWindowSetFrameImage. The driver leaves the new frame's dma-buf
     //    in the slot (and only a completed one — it waits for the GPU).
     if (s_frameDriver != nullptr) {
@@ -477,7 +478,20 @@ static gboolean onRender(GtkGLArea* area, GdkGLContext* context, gpointer user) 
 // ---------------------------------------------------------------------------
 static gboolean framePumpTick(gpointer user) {
     (void)user;
-    if (s_area != nullptr) gtk_widget_queue_draw(s_area);
+    if (s_area != nullptr) {
+        gtk_widget_queue_draw(s_area);
+        // queue_draw's draw_needed walk bails out when an ancestor is already
+        // invalidated, and nothing re-requests a frame after a paint (the
+        // scene is static), so the idle frame clock starves and the window
+        // freezes. queue_render on the window's surface is the robust
+        // re-request: it sets the surface update area and schedules the paint
+        // phase on the frame clock directly (public API, both backends).
+        GtkNative* native = GTK_NATIVE(s_win);
+        if (native != nullptr) {
+            GdkSurface* surface = gtk_native_get_surface(native);
+            if (surface != NULL) gdk_surface_queue_render(surface);
+        }
+    }
     return G_SOURCE_CONTINUE;
 }
 
@@ -559,6 +573,26 @@ const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
           (!gtk_widget_get_realized(s_area) || gtk_widget_get_height(s_area) == 0); i++)
         uiPumpEvents(0.005);
 
+    // Continuous animation: the documented way to keep the compositor-paced
+    // frame clock running is gdk_frame_clock_begin_updating() on the
+    // surface's frame clock. Without it, the idle frame clock stops
+    // requesting frames once the scene goes static, the widget is never
+    // redrawn, and the GL area's "render" signal stops firing — the game
+    // freezes even though every per-frame call is fast (the "~1fps" bug).
+    // begin_updating keeps a frame requested every display refresh until a
+    // matching end_updating (in uiShutdown).
+    {
+        GtkNative* native = GTK_NATIVE(s_win);
+        if (native != nullptr) {
+            GdkSurface* surface = gtk_native_get_surface(native);
+            if (surface != nullptr) {
+                s_frameClock = gdk_surface_get_frame_clock(surface);
+                if (s_frameClock != nullptr)
+                    gdk_frame_clock_begin_updating(s_frameClock);
+            }
+        }
+    }
+
     if (std::getenv("TETRIS_RESIZE_TEST")) g_timeout_add(100, resizeTestTick, nullptr);
 
     // The continuous frame pump (see framePumpTick).
@@ -579,7 +613,7 @@ const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
     s_uiWindow.nwhType = UI_NWH_DEFAULT;
     s_uiWindow.nwh = nullptr;
     s_uiWindow.ndt = nullptr;
-    s_uiWindow.offscreen = 1;  // the renderer renders offscreen (bgfx, Vulkan)
+    s_uiWindow.offscreen = 1;  // the renderer renders offscreen (Skia, Vulkan)
     return &s_uiWindow;
 }
 
@@ -664,6 +698,10 @@ void uiWindowSize(uint32_t* w, uint32_t* h) {
 }
 
 void uiShutdown(void) {
+    if (s_frameClock != nullptr) {
+        gdk_frame_clock_end_updating(s_frameClock);
+        s_frameClock = nullptr;
+    }
     if (s_gl.ready) {
         // C1 current for the objects it owns (scene texture, blit pipeline,
         // the imported frame image).

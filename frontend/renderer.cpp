@@ -1,31 +1,45 @@
-// Renderer implementation (bgfx): the common, platform-agnostic part — the
-// scene construction, the vertex assembly, and the per-frame draw flow.
-// The platform-specific parts (bgfx init for the platform's renderer type,
-// the resize path, the frame handover, the present sync, the screenshot
-// capture) live in the platform modules:
-//   platform/cocoa/renderer.cpp   Metal
+// Renderer implementation (Skia): the common, platform-agnostic part — the
+// scene construction and the per-frame draw flow. All drawing is immediate-
+// mode on a per-frame SkSurface (Ganesh): one canvas clear, then the scene's
+// quads as drawRects with a per-quad UV-mapped shader modulated by a color.
+// The platform-specific parts (the GrDirectContext for the platform's backend
+// (Vulkan / GL-on-ANGLE / Metal), the render surface, the resize path, the
+// frame handover, the present sync, the screenshot capture) live in the
+// platform modules:
+//   platform/cocoa/renderer.mm    Metal
 //   platform/gtk/renderer.cpp     headless Vulkan (offscreen, dma-buf export)
-//   platform/win32/renderer.cpp   Direct3D 11 (composition)
+//   platform/win32/renderer.cpp   GL (GLES) on ANGLE over the UI's D3D11
 #include "renderer.h"
 
 #include "font.h"
-#include "shaders/vs_quad.h"
-#include "shaders/fs_quad.h"
 
-#include <bgfx/bgfx.h>
-
-#include <bimg/bimg.h>
-#include <bimg/decode.h>
-#include <bx/allocator.h>
-#include <bx/filepath.h>
+#include <SkCanvas.h>
+#include <SkColorSpace.h>
+#include <SkImage.h>
+#include <SkImageInfo.h>
+#include <SkMatrix.h>
+#include <SkPaint.h>
+#include <SkPixmap.h>
+#include <SkSamplingOptions.h>
+#include <SkShader.h>
+#include <codec/SkCodec.h>
+#include <core/SkData.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
-#include <cstdarg>
 #include <cstring>
 #include <string>
 #include <vector>
+
+#if defined(__linux__)
+#include <unistd.h>
+#elif defined(__APPLE__)
+#include <mach-o/dyld.h>
+#include <cstdlib>
+#elif defined(_WIN32)
+#include <windows.h>
+#endif
 
 namespace tetris::frontend {
 
@@ -74,7 +88,7 @@ const RGB kOverlaySub {0.75f, 0.78f, 0.85f};
 constexpr float kSolidGrowPx = 0.75f;
 
 // World layout. y grows up; the window center maps to world (13,13) with
-// min(pw,ph)/26 px per world unit (computeOrtho).
+// min(pw,ph)/26 px per world unit (the world CTM in render()).
 const float WORLD_X0 = 0.0f, WORLD_Y0 = 0.0f, WORLD_X1 = 26.0f, WORLD_Y1 = 26.0f;
 
 // field.png (the UI artwork) in image pixels (top-left origin, y down).
@@ -100,57 +114,58 @@ const char* const kBrickFiles[7] = {
     "brick-orange.png",   // L
 };
 
-// Column-major 4x4 helpers (matching bx::mtxOrtho / bx::mtxIdentity).
-void mtxIdentity(float* m) {
-    for (int i = 0; i < 16; i++) m[i] = 0.0f;
-    m[0] = m[5] = m[10] = m[15] = 1.0f;
+// The directory containing the executable, with a trailing path separator
+// (empty when it cannot be determined). Replaces the old bx::Dir::Executable
+// lookup.
+std::string exeDir() {
+    char buf[4096];
+#if defined(__linux__)
+    const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (n > 0) {
+        buf[n] = 0;
+        const char* sl = strrchr(buf, '/');
+        if (sl) return std::string(buf, (size_t)(sl + 1 - buf));
+    }
+#elif defined(__APPLE__)
+    uint32_t sz = sizeof(buf);
+    if (_NSGetExecutablePath(buf, &sz) == 0) {
+        char resolved[4096];
+        if (realpath(buf, resolved)) {
+            const char* sl = strrchr(resolved, '/');
+            if (sl) return std::string(resolved, (size_t)(sl + 1 - resolved));
+        }
+    }
+#elif defined(_WIN32)
+    if (GetModuleFileNameA(nullptr, buf, (DWORD)sizeof(buf)) > 0) {
+        const char* sl = strrchr(buf, '\\');
+        if (sl) return std::string(buf, (size_t)(sl + 1 - buf));  // keep the separator
+    }
+#endif
+    return std::string();
 }
 
-void mtxOrtho(float* m, float l, float r, float b, float t,
-              float n, float f, float off, bool homogeneousNdc) {
-    const float aa = 2.0f / (r - l);
-    const float bb = 2.0f / (t - b);
-    const float cc = (homogeneousNdc ? 2.0f : 1.0f) / (f - n);
-    const float dd = (l + r) / (l - r);
-    const float ee = (t + b) / (b - t);
-    const float ff = homogeneousNdc ? (n + f) / (n - f) : n / (n - f);
-    for (int i = 0; i < 16; i++) m[i] = 0.0f;
-    m[0] = aa;   m[5] = bb;   m[10] = cc;
-    m[12] = dd + off; m[13] = ee; m[14] = ff;
-    m[15] = 1.0f;
+// Decode a PNG file (looked up by the caller) into a premultiplied-N32
+// SkImage. Returns nullptr on any failure.
+sk_sp<SkImage> decodePng(const std::string& path) {
+    sk_sp<const SkData> data = SkData::MakeFromFileName(path.c_str());
+    if (!data) return nullptr;
+    std::unique_ptr<SkCodec> codec = SkCodec::MakeFromData(std::move(data));
+    if (!codec) return nullptr;
+    const SkISize d = codec->dimensions();
+    SkImageInfo info = SkImageInfo::MakeN32Premul(d.width(), d.height(),
+                                                  SkColorSpace::MakeSRGB());
+    std::vector<uint8_t> buf((size_t)info.width() * info.height() * 4);
+    if (codec->getPixels(info, buf.data(), info.minRowBytes()) != SkCodec::kSuccess) {
+        return nullptr;
+    }
+    SkPixmap pm(info, buf.data(), info.minRowBytes());
+    return SkImages::RasterFromPixmapCopy(pm);
 }
-
-struct ShotCallback : bgfx::CallbackI {
-    void fatal(const char*, uint16_t, bgfx::Fatal::Enum, const char* _str) override {
-        fprintf(stderr, "[bgfx] fatal: %s\n", _str ? _str : "");
-    }
-    void traceVargs(const char*, uint16_t, const char* _fmt, va_list _args) override {
-        vfprintf(stderr, _fmt, _args); fputc('\n', stderr);
-    }
-    void profilerBegin(const char*, uint32_t, const char*, uint16_t) override {}
-    void profilerBeginLiteral(const char*, uint32_t, const char*, uint16_t) override {}
-    void profilerEnd() override {}
-    uint32_t cacheReadSize(uint64_t) override { return 0; }
-    bool cacheRead(uint64_t, void*, uint32_t) override { return false; }
-    void cacheWrite(uint64_t, const void*, uint32_t) override {}
-    void captureBegin(uint32_t, uint32_t, uint32_t, bgfx::TextureFormat::Enum, bool) override {}
-    void captureEnd() override {}
-    void captureFrame(const void*, uint32_t) override {}
-    void screenShot(const char* _filePath, uint32_t _w, uint32_t _h, uint32_t _pitch,
-                    bgfx::TextureFormat::Enum _format, const void* _data, uint32_t, bool _yflip) override {
-        // Screenshot: bgfx hands us 4-byte pixels (RGBA or BGRA depending on
-        // backend); writeBmp writes a 24-bit BMP (B G R order).
-        bool isBgra = _format == bgfx::TextureFormat::BGRA8;
-        writeBmp(_filePath, _w, _h, _pitch, (const uint8_t*)_data, _yflip, isBgra);
-    }
-};
-
-ShotCallback g_shotImpl;
 
 }  // namespace
 
-// Screenshot: bgfx hands us 4-byte pixels (RGBA or BGRA depending on
-// backend); we write a 24-bit BMP (B G R order).
+// Screenshot: 4-byte pixels (RGBA premultiplied; the alpha is 255 everywhere,
+// so premultiplied == straight); we write a 24-bit BMP (B G R order).
 void writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch,
               const uint8_t* data, bool yflip, bool isBgra) {
     uint32_t rowBytes = w * 3;
@@ -206,38 +221,23 @@ Renderer::Renderer() {}
 Renderer::~Renderer() {}
 
 bool Renderer::init(const UiWindow* win) {
-    bgfx::Init init;
-    init.callback = &g_shotImpl;
-    if (!platformInit(win, init)) return false;
-    if (!bgfx::init(init)) {
-        fprintf(stderr, "[tetris] bgfx init failed\n");
-        return false;
-    }
-    caps = bgfx::getCaps();
+    if (!platformInit(win)) return false;
 
-    layout.begin();
-    layout.add(bgfx::Attrib::Position, 2, bgfx::AttribType::Float);
-    layout.add(bgfx::Attrib::TexCoord0, 2, bgfx::AttribType::Float);
-    layout.add(bgfx::Attrib::Color0, 3, bgfx::AttribType::Float);
-    layout.end();
-
-    const bgfx::Memory* vsMem = bgfx::makeRef(vs_quad, sizeof(vs_quad));
-    const bgfx::Memory* fsMem = bgfx::makeRef(fs_quad, sizeof(fs_quad));
-    bgfx::ShaderHandle vs = bgfx::createShader(vsMem);
-    bgfx::ShaderHandle fs = bgfx::createShader(fsMem);
-    program = bgfx::createProgram(vs, fs, true);
-
+    // Font atlas: build the 128x72 RGBA8 (white glyphs + white strip) into a
+    // CPU buffer, then upload it as a raster SkImage. The glyphs are either
+    // fully opaque white or fully transparent, so straight == premultiplied
+    // and the N32Premul upload is lossless.
     std::vector<uint8_t> atlasData((size_t)ATLAS_W * ATLAS_H * 4);
     buildAtlas(atlasData.data(), ATLAS_W, ATLAS_H);
-    const bgfx::Memory* aMem = bgfx::copy(atlasData.data(), (uint32_t)atlasData.size());
-    uint64_t sflags = BGFX_TEXTURE_NONE
-        | BGFX_SAMPLER_MIN_POINT | BGFX_SAMPLER_MAG_POINT | BGFX_SAMPLER_MIP_POINT;
-    atlas = bgfx::createTexture2D(ATLAS_W, ATLAS_H, false, 1, bgfx::TextureFormat::RGBA8, sflags, aMem);
-    uTex = bgfx::createUniform("s_texture", bgfx::UniformType::Sampler);
+    SkImageInfo ainfo = SkImageInfo::MakeN32Premul(ATLAS_W, ATLAS_H,
+                                                   SkColorSpace::MakeSRGB());
+    SkPixmap apm(ainfo, atlasData.data(), ATLAS_W * 4);
+    m_fontAtlas = SkImages::RasterFromPixmapCopy(apm);
+    if (!m_fontAtlas) {
+        fprintf(stderr, "[tetris] font atlas creation failed\n");
+        return false;
+    }
 
-    vbuf = bgfx::createDynamicVertexBuffer(8192, layout, BGFX_BUFFER_ALLOW_RESIZE);
-    // The field background quad (two triangles, like addQuad).
-    fieldVbuf = bgfx::createDynamicVertexBuffer(6, layout, BGFX_BUFFER_ALLOW_RESIZE);
     loadFieldImage();
     loadBricks();
     ok = true;
@@ -246,16 +246,17 @@ bool Renderer::init(const UiWindow* win) {
 
 void Renderer::shutdown() {
     if (!ok) return;
+    // The GL backend needs its context current while the surface and the
+    // GrDirectContext are destroyed (their destructors issue GL calls); the
+    // other backends have nothing to do here.
+    platformPreContextDestroy();
+    // Release the render surface (it holds backend views into the platform's
+    // resources), then the GrDirectContext (its destructor flushes and syncs
+    // the outstanding GPU work on the platform device, so it must still be
+    // alive), and finally the platform's own objects.
+    m_surface.reset();
+    m_gr.reset();
     platformShutdown();
-    if (bgfx::isValid(vbuf)) bgfx::destroy(vbuf);
-    if (bgfx::isValid(fieldVbuf)) bgfx::destroy(fieldVbuf);
-    if (bgfx::isValid(fieldTex)) bgfx::destroy(fieldTex);
-    if (bgfx::isValid(brickVbuf)) bgfx::destroy(brickVbuf);
-    if (bgfx::isValid(brickTex)) bgfx::destroy(brickTex);
-    if (bgfx::isValid(atlas)) bgfx::destroy(atlas);
-    if (bgfx::isValid(uTex)) bgfx::destroy(uTex);
-    if (bgfx::isValid(program)) bgfx::destroy(program);
-    bgfx::shutdown();
     ok = false;
 }
 
@@ -267,71 +268,71 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
         lastH = ph;
     }
     const Layout L = computeLayout(pw, ph);
-    m_verts.clear();
-    m_brickVerts.clear();
+    m_quads.clear();
+    m_brickQuads.clear();
     // Per-side inflation for the solid/brick quads (world units). The scene
-    // spans min(pw,ph) pixels over 26 world units (computeOrtho), so
+    // spans min(pw,ph) pixels over 26 world units (the world CTM below), so
     // kSolidGrowPx of screen space is kSolidGrowPx/scale world units.
     const float scale = (float)(pw < ph ? pw : ph) / 26.0f;
     const float grow = scale > 0.0f ? kSolidGrowPx / scale : 0.0f;
     buildScene(L, s, grow);
 
-    float view[16], proj[16];
-    mtxIdentity(view);
-    computeOrtho(proj, pw, ph);
-    bgfx::setViewTransform(0, view, proj);
-    bgfx::setViewRect(0, 0, 0, (uint16_t)pw, (uint16_t)ph);
+    // Per-frame view setup (the Metal nextDrawable + surface wrap; the GL
+    // context bind). Must run before the canvas is obtained: it (re)creates
+    // m_surface.
     platformPrepareView();
-    // Blending composites the text glyphs (straight alpha from the atlas)
-    // and the brick gems (alpha from the texture) over the scene; opaque
-    // geometry (a=1) is unaffected.
-    bgfx::setState(BGFX_STATE_WRITE_RGB | BGFX_STATE_BLEND_ALPHA);
+    if (!m_surface) return false;
+    SkCanvas* canvas = m_surface->getCanvas();
+
+    // Clear to the background (the same 0x101018 as the window bg / GTK CSS).
+    canvas->drawColor(SkColorSetARGB(0xFF, 0x10, 0x10, 0x18), SkBlendMode::kSrc);
+
+    // World CTM: the window center maps to world (13,13) with min(pw,ph)/26
+    // px per world unit, and world y grows up (hence the -scale on y). This
+    // is the Skia equivalent of the old ortho projection.
+    SkMatrix world;
+    world.setTranslate((float)pw * 0.5f, (float)ph * 0.5f);
+    world.preScale(scale, -scale);
+    world.preTranslate(-13.0f, -13.0f);
+    canvas->save();
+    canvas->concat(world);
 
     bool submitted = false;
     // 1) Field background first (it is below everything).
-    if (bgfx::isValid(fieldTex)) {
-        std::vector<Vert> fv;
+    if (m_fieldTex) {
+        std::vector<Quad> fv;
         drawField(fv, pw, ph);
-        const bgfx::Memory* fmem = bgfx::copy(fv.data(), (uint32_t)(fv.size() * sizeof(Vert)));
-        bgfx::update(fieldVbuf, 0, fmem);
-        bgfx::setTexture(0, uTex, fieldTex);
-        bgfx::setVertexBuffer(0, fieldVbuf, 0, (uint32_t)fv.size());
-        bgfx::submit(0, program);
+        for (const Quad& q : fv) drawQuad(canvas, q, m_fieldTex.get(), SkFilterMode::kLinear);
         submitted = true;
     }
     // 2) Brick gems: locked cells, ghost, current piece, NEXT preview.
-    if (m_bricksOk && !m_brickVerts.empty()) {
-        const bgfx::Memory* bmem =
-            bgfx::copy(m_brickVerts.data(), (uint32_t)(m_brickVerts.size() * sizeof(Vert)));
-        bgfx::update(brickVbuf, 0, bmem);
-        bgfx::setTexture(0, uTex, brickTex);
-        bgfx::setVertexBuffer(0, brickVbuf, 0, (uint32_t)m_brickVerts.size());
-        bgfx::submit(0, program);
+    if (m_bricksOk && !m_brickQuads.empty()) {
+        for (const Quad& q : m_brickQuads) {
+            drawQuad(canvas, q, m_brickTex.get(), SkFilterMode::kLinear);
+        }
         submitted = true;
     }
     // 3) Text/HUD (font atlas). When the brick images are missing the brick
     //    cells land here too (solid quads from the atlas's white strip).
-    if (!m_verts.empty()) {
-        const bgfx::Memory* mem =
-            bgfx::copy(m_verts.data(), (uint32_t)(m_verts.size() * sizeof(Vert)));
-        bgfx::update(vbuf, 0, mem);
-        bgfx::setTexture(0, uTex, atlas);
-        // Draw exactly the vertices we uploaded this frame. Without the
-        // count, setVertexBuffer draws the whole dynamic buffer (8192
-        // verts), so any stale tail left by a smaller/larger previous
-        // upload (or garbage latched during a fast resize) is re-rendered
-        // over the scene every frame — the static cyan/blue bands seen
-        // after resizing.
-        bgfx::setVertexBuffer(0, vbuf, 0, (uint32_t)m_verts.size());
-        bgfx::submit(0, program);
+    if (!m_quads.empty()) {
+        for (const Quad& q : m_quads) {
+            drawQuad(canvas, q, m_fontAtlas.get(), SkFilterMode::kNearest);
+        }
         submitted = true;
     }
+    canvas->restore();
     return submitted;
 }
 
 void Renderer::endFrame() {
     if (!ok) return;
-    bgfx::frame();
+    // flushAndSubmit, not flush: in this Skia (Ganesh, post-GrDrawingManager split)
+    // flush() only RECORDS the ops into the current backend command buffer; a separate
+    // submit() is required to send the work to the GPU queue (GrDirectContext.h).
+    // With flush() alone the Vulkan queue was only submitted by Skia's internal
+    // 100-render-pass safety cap (kMaxRenderPassesBeforeFlush), so the scene image
+    // (and its dma-buf) updated once per ~100 frames instead of every frame.
+    if (m_gr) m_gr->flushAndSubmit();
     platformPresentFrame();
 }
 
@@ -345,25 +346,36 @@ void Renderer::requestScreenShot(const char* path) {
     platformRequestScreenShot(path);
 }
 
+void Renderer::platformRequestScreenShot(const char* path) {
+    if (!m_surface) { fprintf(stderr, "[tetris] screenshot: no surface\n"); return; }
+    sk_sp<SkImage> snap = m_surface->makeImageSnapshot();
+    if (!snap) { fprintf(stderr, "[tetris] screenshot: makeImageSnapshot() null\n"); return; }
+    SkImageInfo info = SkImageInfo::MakeN32Premul(snap->width(), snap->height(),
+                                                 SkColorSpace::MakeSRGB());
+    std::vector<uint8_t> px((size_t)info.width() * info.height() * 4);
+    if (!snap->readPixels(info, px.data(), info.minRowBytes(), 0, 0)) {
+        fprintf(stderr, "[tetris] screenshot: readPixels failed\n");
+        return;
+    }
+    // The readback buffer is kN32 (kBGRA_8888) — its bytes are B,G,R,A.
+    writeBmp(path, (uint32_t)info.width(), (uint32_t)info.height(),
+             (uint32_t)info.width() * 4, px.data(), /*yflip=*/false, /*isBgra=*/true);
+}
+
 // y0 = bottom, y1 = top (world y grows up). v grows down in the texture.
 // grow (world units, per side) inflates the quad so adjacent solid quads
 // overlap by 2*grow in screen space — see kSolidGrowPx. Only pass it for
 // solid quads (the uniform white strip makes the stretch invisible).
-void Renderer::addQuad(std::vector<Vert>& v, float x0, float y0, float x1, float y1,
+void Renderer::addQuad(std::vector<Quad>& v, float x0, float y0, float x1, float y1,
                        const UVRect& uv, float r, float g, float b, float grow) {
     x0 -= grow;
     y0 -= grow;
     x1 += grow;
     y1 += grow;
-    v.push_back({x0, y0, uv.u0, uv.v1, r, g, b});  // BL
-    v.push_back({x1, y0, uv.u1, uv.v1, r, g, b});  // BR
-    v.push_back({x0, y1, uv.u0, uv.v0, r, g, b});  // TL
-    v.push_back({x1, y0, uv.u1, uv.v1, r, g, b});  // BR
-    v.push_back({x1, y1, uv.u1, uv.v0, r, g, b});  // TR
-    v.push_back({x0, y1, uv.u0, uv.v0, r, g, b});  // TL
+    v.push_back({x0, y0, x1, y1, uv.u0, uv.v0, uv.u1, uv.v1, r, g, b});
 }
 
-void Renderer::drawText(std::vector<Vert>& v, float x, float y, const std::string& s,
+void Renderer::drawText(std::vector<Quad>& v, float x, float y, const std::string& s,
                         const RGB& c, float cell) {
     for (char ch : s) {
         char cc = ch;
@@ -377,10 +389,10 @@ void Renderer::drawText(std::vector<Vert>& v, float x, float y, const std::strin
 void Renderer::drawBrickCell(float x0, float y0, float x1, float y1, int t,
                              const RGB& c, float grow) {
     if (m_bricksOk) {
-        addQuad(m_brickVerts, x0, y0, x1, y1, brickUV(t), c.r, c.g, c.b, grow);
+        addQuad(m_brickQuads, x0, y0, x1, y1, brickUV(t), c.r, c.g, c.b, grow);
     } else {
         // No brick images: solid-color quad from the font atlas's white strip.
-        addQuad(m_verts, x0, y0, x1, y1, solidUV(), c.r, c.g, c.b, grow);
+        addQuad(m_quads, x0, y0, x1, y1, solidUV(), c.r, c.g, c.b, grow);
     }
 }
 
@@ -395,7 +407,7 @@ void Renderer::drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
     }
 }
 
-void Renderer::drawValue(std::vector<Vert>& v, const RectF& slot, int value, int maxDigits) {
+void Renderer::drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits) {
     const std::string text = std::to_string(value);
     const float sw = slot.x1 - slot.x0, sh = slot.y1 - slot.y0;
     // Cell: half the panel's height, but never wider than the panel for the
@@ -406,7 +418,7 @@ void Renderer::drawValue(std::vector<Vert>& v, const RectF& slot, int value, int
              (slot.y0 + slot.y1) * 0.5f - cell * 0.5f, text, kValue, cell);
 }
 
-void Renderer::drawOverlay(std::vector<Vert>& v, const Layout& L, const std::string& head,
+void Renderer::drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
                            const std::string& sub, float grow) {
     addQuad(v, L.board.x0, L.board.y0, L.board.x1, L.board.y1,
             solidUV(), kOverlayDim.r, kOverlayDim.g, kOverlayDim.b, grow);
@@ -465,9 +477,9 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
 
     // HUD values: gold text centered in the artwork's right-side panels
     // (the labels are part of the artwork itself).
-    drawValue(m_verts, L.score, s.score, 9);
-    drawValue(m_verts, L.level, s.level, 3);
-    drawValue(m_verts, L.lines, s.lines, 4);
+    drawValue(m_quads, L.score, s.score, 9);
+    drawValue(m_quads, L.level, s.level, 3);
+    drawValue(m_quads, L.lines, s.lines, 4);
 
     // NEXT preview: a 4x4 box of gems centered in the NEXT panel.
     const float nextW = L.next.x1 - L.next.x0, nextH = L.next.y1 - L.next.y0;
@@ -476,8 +488,41 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
              (L.next.y0 + L.next.y1) * 0.5f - 2.0f * ncell, ncell, grow);
 
     // Overlays (dim the board rect only).
-    if (s.gameOver) drawOverlay(m_verts, L, "GAME OVER", "r restart  -  q quit", grow);
-    else if (s.paused) drawOverlay(m_verts, L, "PAUSED", "press p to resume", grow);
+    if (s.gameOver) drawOverlay(m_quads, L, "GAME OVER", "r restart  -  q quit", grow);
+    else if (s.paused) drawOverlay(m_quads, L, "PAUSED", "press p to resume", grow);
+}
+
+// Draw one scene quad into the canvas (the world CTM is already
+// concatenated). The per-quad UV matrix maps the quad's (grown) world rect to
+// the atlas rect (u/v both grow to the right/down of the texture), and the
+// paint color (opaque, rgb = the modulation) multiplies the premultiplied
+// texture — the same composition as the old bgfx shader (premultiplied
+// texture * vertex color, src-over over the opaque clear).
+void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex, SkFilterMode filter) {
+    if (tex == nullptr || q.x1 <= q.x0 || q.y1 <= q.y0) return;
+    // Skia's image-shader localMatrix maps the texture's PIXEL space onto the
+    // geometry's local space, and the shader samples at localMatrix^-1 * coord
+    // (SkImageShader::MakeForDrawRect, used by drawImageRect, passes
+    // RectToRect(srcPx, dst) as exactly this matrix). Map the requested texel
+    // rect onto the quad: its top-left (u0,v0) — v=0 is the texture's top —
+    // lands on the quad's top edge (y1), its bottom-right on (x1,y0); this is
+    // the same per-vertex mapping the original engine baked into vertex UVs.
+    const float tw = (float)tex->width();
+    const float th = (float)tex->height();
+    const float sx = (q.x1 - q.x0) / ((q.u1 - q.u0) * tw);
+    const float sy = (q.y0 - q.y1) / ((q.v1 - q.v0) * th);
+    const float tx = q.x0 - sx * q.u0 * tw;
+    const float ty = q.y1 - sy * q.v0 * th;
+    SkMatrix uv;
+    uv.setScaleTranslate(sx, sy, tx, ty);
+
+    SkPaint paint;
+    paint.setShader(tex->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
+                                    SkSamplingOptions(filter), &uv));
+    paint.setColor(SkColorSetARGB(0xFF,
+                                  (int)(q.r * 255.0f), (int)(q.g * 255.0f),
+                                  (int)(q.b * 255.0f)));
+    canvas->drawRect(SkRect::MakeLTRB(q.x0, q.y0, q.x1, q.y1), paint);
 }
 
 UVRect Renderer::brickUV(int t) const {
@@ -528,54 +573,53 @@ Layout Renderer::computeLayout(uint32_t pw, uint32_t ph) const {
     return L;
 }
 
+void Renderer::loadFieldImage() {
+    // The res folder is copied next to the executable; look for the image
+    // there, then in the working directory (for a source-tree run).
+    const std::string candidates[] = {
+        exeDir() + "res/field.png",
+        "res/field.png",
+    };
+    for (const std::string& path : candidates) {
+        m_fieldTex = decodePng(path);
+        if (m_fieldTex) {
+            fieldW = (uint32_t)m_fieldTex->width();
+            fieldH = (uint32_t)m_fieldTex->height();
+            fprintf(stderr, "[tetris] field image %ux%u from %s\n",
+                    fieldW, fieldH, path.c_str());
+            return;
+        }
+    }
+    fprintf(stderr, "[tetris] field image not found (looked next to the executable "
+                    "and in the working directory); rendering without it\n");
+}
+
 void Renderer::loadBricks() {
     // Decode the seven brick textures and pack them into one 4x2 atlas
     // (index = piece id, row-major). All images must be the same size.
-    bx::FilePath exe(bx::Dir::Executable);
-    const bx::StringView dir = exe.getPath();
-    const std::string exeDir = std::string(dir.getPtr(), (size_t)dir.getLength());
-
     std::vector<std::vector<uint8_t>> px(7);
     uint32_t bw = 0, bh = 0;
     for (int i = 0; i < 7; i++) {
         const std::string candidates[] = {
-            exeDir + std::string("res/") + kBrickFiles[i],
+            exeDir() + std::string("res/") + kBrickFiles[i],
             std::string("res/") + kBrickFiles[i],
         };
         bool got = false;
         for (const std::string& path : candidates) {
-            FILE* f = fopen(path.c_str(), "rb");
-            if (!f) continue;
-            std::vector<uint8_t> data;
-            uint8_t chunk[8192];
-            size_t n;
-            while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0)
-                data.insert(data.end(), chunk, chunk + n);
-            fclose(f);
-            if (data.empty()) continue;
-
-            bx::DefaultAllocator alloc;
-            bx::Error err;
-            bimg::ImageContainer* img =
-                bimg::imageParse(&alloc, data.data(), (uint32_t)data.size(),
-                                 bimg::TextureFormat::RGBA8, &err);
-            if (!img) {
-                fprintf(stderr, "[tetris] cannot decode %s: %s\n", path.c_str(),
-                        err.getMessage().getCPtr());
-                continue;
-            }
-            if (bw == 0) { bw = img->m_width; bh = img->m_height; }
-            if (img->m_width != bw || img->m_height != bh ||
-                img->m_size != (uint32_t)bw * bh * 4) {
+            sk_sp<SkImage> img = decodePng(path);
+            if (!img) continue;
+            if (bw == 0) { bw = (uint32_t)img->width(); bh = (uint32_t)img->height(); }
+            if ((uint32_t)img->width() != bw || (uint32_t)img->height() != bh) {
                 fprintf(stderr, "[tetris] brick %s is %ux%u, expected %ux%u; "
                                 "using solid colors for pieces\n",
-                        kBrickFiles[i], img->m_width, img->m_height, bw, bh);
-                bimg::imageFree(img);
+                        kBrickFiles[i], (uint32_t)img->width(), (uint32_t)img->height(), bw, bh);
                 return;
             }
-            const uint8_t* d = (const uint8_t*)img->m_data;
-            px[i].assign(d, d + img->m_size);
-            bimg::imageFree(img);
+            // Read the (premultiplied) pixels back into the atlas pack buffer.
+            SkImageInfo info = img->imageInfo();
+            std::vector<uint8_t> buf((size_t)info.width() * info.height() * info.bytesPerPixel());
+            if (!img->readPixels(info, buf.data(), info.minRowBytes(), 0, 0)) return;
+            px[i] = std::move(buf);
             got = true;
             break;
         }
@@ -587,7 +631,7 @@ void Renderer::loadBricks() {
         }
     }
 
-    // Pack the 4x2 atlas (RGBA8, top row first; v=0 is the top).
+    // Pack the 4x2 atlas (RGBA8 premultiplied, top row first; v=0 is the top).
     const uint32_t aw = bw * 4, ah = bh * 2;
     std::vector<uint8_t> atlasData((size_t)aw * ah * 4, 0);
     for (int i = 0; i < 7; i++) {
@@ -599,93 +643,26 @@ void Renderer::loadBricks() {
             memcpy(dst, src, (size_t)bw * 4);
         }
     }
-    const bgfx::Memory* mem = bgfx::copy(atlasData.data(), (uint32_t)atlasData.size());
-    // No flags = linear min/mag filtering (the bgfx default).
-    brickTex = bgfx::createTexture2D((uint16_t)aw, (uint16_t)ah, false, 1,
-                                     bgfx::TextureFormat::RGBA8, BGFX_TEXTURE_NONE, mem);
-    if (!bgfx::isValid(brickTex)) {
+    SkImageInfo ainfo = SkImageInfo::MakeN32Premul((int)aw, (int)ah,
+                                                   SkColorSpace::MakeSRGB());
+    SkPixmap apm(ainfo, atlasData.data(), aw * 4);
+    m_brickTex = SkImages::RasterFromPixmapCopy(apm);
+    if (!m_brickTex) {
         fprintf(stderr, "[tetris] brick atlas creation failed; using solid colors for pieces\n");
         return;
     }
     brickW = bw;
     brickH = bh;
-    brickVbuf = bgfx::createDynamicVertexBuffer(8192, layout, BGFX_BUFFER_ALLOW_RESIZE);
     m_bricksOk = true;
     fprintf(stderr, "[tetris] brick atlas %ux%u (%ux%u cells, 7 bricks)\n", aw, ah, bw, bh);
 }
 
-void Renderer::computeOrtho(float* proj, uint32_t pw, uint32_t ph) const {
-    float worldW = WORLD_X1 - WORLD_X0, worldH = WORLD_Y1 - WORLD_Y0;
-    float winAspect = (float)pw / (float)ph;
-    float worldAspect = worldW / worldH;
-    float cx = (WORLD_X0 + WORLD_X1) * 0.5f;
-    float cy = (WORLD_Y0 + WORLD_Y1) * 0.5f;
-    float vw, vh;
-    if (winAspect > worldAspect) { vh = worldH; vw = worldH * winAspect; }
-    else { vw = worldW; vh = worldW / winAspect; }
-    float left = cx - vw * 0.5f, right = cx + vw * 0.5f;
-    float bottom = cy - vh * 0.5f, top = cy + vh * 0.5f;
-    mtxOrtho(proj, left, right, bottom, top, -1.0f, 1.0f, 0.0f, caps->homogeneousDepth);
-}
-
-void Renderer::loadFieldImage() {
-    // The res folder is copied next to the executable; look for the image
-    // there, then in the working directory (for a source-tree run).
-    bx::FilePath exe(bx::Dir::Executable);
-    const bx::StringView dir = exe.getPath();
-    const std::string exeDir = std::string(dir.getPtr(), (size_t)dir.getLength());
-    const std::string candidates[] = {
-        exeDir + "res/field.png",
-        "res/field.png",
-    };
-    for (const std::string& path : candidates) {
-        FILE* f = fopen(path.c_str(), "rb");
-        if (!f) continue;
-        std::vector<uint8_t> data;
-        uint8_t chunk[8192];
-        size_t n;
-        while ((n = fread(chunk, 1, sizeof(chunk), f)) > 0)
-            data.insert(data.end(), chunk, chunk + n);
-        fclose(f);
-        if (data.empty()) continue;
-
-        bx::DefaultAllocator alloc;
-        bx::Error err;
-        bimg::ImageContainer* img =
-            bimg::imageParse(&alloc, data.data(), (uint32_t)data.size(),
-                             bimg::TextureFormat::RGBA8, &err);
-        if (!img) {
-            fprintf(stderr, "[tetris] cannot decode %s: %s\n", path.c_str(),
-                    err.getMessage().getCPtr());
-            continue;
-        }
-        const bgfx::Memory* mem = bgfx::copy(img->m_data, img->m_size);
-        // No flags = linear min/mag filtering (the bgfx default), which is
-        // what we want: the image is scaled down to window size.
-        const uint64_t sflags = BGFX_TEXTURE_NONE;
-        fieldTex = bgfx::createTexture2D((uint16_t)img->m_width, (uint16_t)img->m_height,
-                                         false, 1, bgfx::TextureFormat::RGBA8, sflags, mem);
-        if (bgfx::isValid(fieldTex)) {
-            fieldW = img->m_width;
-            fieldH = img->m_height;
-            fprintf(stderr, "[tetris] field image %ux%u from %s\n",
-                    fieldW, fieldH, path.c_str());
-            bimg::imageFree(img);
-            return;
-        }
-        fprintf(stderr, "[tetris] field texture creation failed for %s\n", path.c_str());
-        bimg::imageFree(img);
-    }
-    fprintf(stderr, "[tetris] field image not found (looked next to the executable "
-                    "and in the working directory); rendering without it\n");
-}
-
-void Renderer::drawField(std::vector<Vert>& v, uint32_t pw, uint32_t ph) {
-    // Contain-fit: the image keeps its aspect and touches left+right or
-    // top+bottom, centered in the window. The ortho projection maps the 26x26
-    // world (center (13,13)) to the window with min(pw,ph)/26 px per world
-    // unit, so the image's screen-space half-extents become world
-    // half-extents by dividing by that scale.
+// Contain-fit: the image keeps its aspect and touches left+right or
+// top+bottom, centered in the window. The world CTM maps the 26x26 world
+// (center (13,13)) to the window with min(pw,ph)/26 px per world unit, so the
+// image's screen-space half-extents become world half-extents by dividing by
+// that scale.
+void Renderer::drawField(std::vector<Quad>& v, uint32_t pw, uint32_t ph) {
     const float imgAspect = (float)fieldW / (float)fieldH;
     const float winAspect = (float)pw / (float)ph;
     float dw, dh;  // image size in window pixels

@@ -1,4 +1,4 @@
-// Platform-neutral window + keyboard input layer for the bgfx Tetris port.
+// Platform-neutral window + keyboard input layer for the Skia Tetris port.
 // Exposes a small C API so the C++ game (main.cpp) stays free of
 // Objective-C++ / GTK / Win32+D3D11 details. Implemented by
 // platform/cocoa/window.mm (Cocoa), platform/gtk/window.cpp
@@ -11,7 +11,7 @@
 extern "C" {
 #endif
 
-// Native window handle kinds, mirroring bgfx::NativeWindowHandleType.
+// Native window handle kinds (consumed by the renderer's platform layer).
 enum {
 	UI_NWH_DEFAULT = 0,   // platform's primary window (NSWindow* / X11 XID)
 	UI_NWH_WAYLAND = 1    // wl_surface*
@@ -24,34 +24,37 @@ enum {
 	KEY_CW, KEY_CCW, KEY_DROP, KEY_PAUSE, KEY_RESTART, KEY_QUIT
 };
 
-// Native window data handed to bgfx::Init.platformData.
+// Native window data handed to the renderer's platformInit().
 typedef struct {
 	uint32_t nwhType;   // UI_NWH_*
 	void*    nwh;
 	void*    ndt;      // native display: X11 Display* / Wayland wl_display* (or NULL)
 	// 1: the renderer renders offscreen: on Linux (the GTK GL area path,
-	//    X11 + Wayland) into a headless-Vulkan bgfx texture that the UI
-	//    layer imports per frame (dma-buf, see uiWindowSetFrameImage) and
-	//    blits 1:1 as a full-frame quad in the GL area's native GLES2
-	//    context (GPU to GPU, only the texture crosses the Vulkan/GL
-	//    boundary, nwh/ndt unused); on Windows into the UI layer's
-	//    full-window D3D11 scene texture (context/backBuffer below), which
-	//    the UI layer blits to the composition swap chain's back buffer and
-	//    presents through DirectComposition. 0: the renderer presents to
-	//    nwh directly (macOS).
+	//    X11 + Wayland) on a headless Skia Vulkan device (no window) into a
+	//    linear device image that the UI layer imports per frame (dma-buf,
+	//    see uiWindowSetFrameImage) and blits 1:1 as a full-frame quad in
+	//    the GL area's native GLES2 context (GPU to GPU, only the texture
+	//    crosses the Vulkan/GL boundary, nwh/ndt unused); on Windows into
+	//    the UI layer's full-window D3D11 scene texture (context/backBuffer
+	//    below; the Skia GL / ANGLE context wraps it as an EGL pbuffer),
+	//    which the UI layer blits to the composition swap chain's back
+	//    buffer and presents through DirectComposition. 0: the renderer
+	//    presents to nwh directly (macOS).
 	uint32_t offscreen;
 	// Windows composition path only (offscreen == 1); all D3D11 types:
-	//   context    — the ID3D11Device* bgfx adopts (platformData.context);
-	//                bgfx AddRefs it, the UI layer owns the base reference.
+	//   context    — the ID3D11Device* the renderer builds its ANGLE
+	//                device on (platformData.context); the renderer
+	//                AddRefs it, the UI layer owns the base reference.
 	//   backBuffer — the ID3D11RenderTargetView* over the UI layer's
 	//                full-window scene texture (platformData.backBuffer) —
-	//                the surface bgfx renders the game into. bgfx never
-	//                releases it; the UI layer re-creates it on resize
-	//                (uiWindowResize) and re-points bgfx at it with
-	//                bgfx::setPlatformData() + bgfx::reset(). The UI layer
-	//                then blits the scene texture to the swap chain's back
-	//                buffer and presents (the swap chain itself is fully
-	//                owned by the UI layer).
+	//                the surface the renderer wraps as an EGL pbuffer and
+	//                draws the game into. The renderer never releases it;
+	//                the UI layer re-creates it on resize (uiWindowResize),
+	//                and the renderer re-wraps it (its platformResize calls
+	//                uiWindowResize). The UI layer then blits the scene
+	//                texture to the swap chain's back buffer and presents
+	//                (the swap chain itself is fully owned by the UI
+	//                layer).
 	// NULL on other platforms.
 	void*    context;
 	void*    backBuffer;
@@ -61,7 +64,7 @@ typedef struct {
 void uiInit(void);
 
 // Create a titled, resizable window and return its native window data
-// (for bgfx::Init.platformData). Must be called on the main thread.
+// (for the renderer's platformInit). Must be called on the main thread.
 const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title);
 
 // Pump UI events non-blockingly (keys, resize, close). Call on the main thread each frame.
@@ -101,18 +104,19 @@ void uiSetFrameSyncCallback(UiFrameSyncCallback cb, void* userData);
 // "render" callback (paced by the compositor's frame clock) or from
 // uiPumpEvents / the resize handler (paced by the vsync present) — with the
 // UI layer's rendering context current. cb() updates the game and renders
-// the scene (single-threaded bgfx driven on this thread: bgfx::frame() does
-// the GPU submit inline on the caller); the UI layer then presents (the GL
-// area blit, or the composition swap chain's Present). Never called on other
+// the scene (single-threaded Skia driven on this thread: the GPU submit
+// happens inline on the caller); the UI layer then presents (the GL area
+// blit, or the composition swap chain's Present). Never called on other
 // platforms.
 typedef void (*UiFrameDriver)(uint32_t pixelW, uint32_t pixelH, double dt, void* userData);
 void uiSetFrameDriver(UiFrameDriver cb, void* userData);
 
 // Windows composition path only: resize the composition swap chain to
-// (w, h) and (re)create the UI layer's full-window scene texture (bgfx's
-// render target + the blit's source); returns the (new) scene RTV for
-// bgfx::setPlatformData(), or NULL on failure. Called by the renderer on a
-// size change, on the UI thread. No-op on other platforms (returns NULL).
+// (w, h) and (re)create the UI layer's full-window scene texture (the
+// blit's source + the renderer's render target, wrapped as an EGL pbuffer);
+// returns the (new) scene RTV for the renderer to wrap, or NULL on failure.
+// Called by the renderer on a size change, on the UI thread. No-op on other
+// platforms (returns NULL).
 void* uiWindowResize(uint32_t w, uint32_t h);
 
 // Linux GL area path only (offscreen == 1): the renderer calls this after
@@ -127,11 +131,11 @@ void* uiWindowResize(uint32_t w, uint32_t h);
 void uiWindowSetFrameImage(int32_t fd, uint64_t modifier, uint32_t pitch);
 
 // Windows composition path only: read the full-window scene texture (the
-// frame bgfx just rendered; the blit copies it 1:1 to the swap chain's back
-// buffer, so it is exactly the frame about to be presented) back into `out`
-// as RGBA rows, top to bottom (w*h*4 bytes at most). Returns the number of
-// bytes written, or -1 on error / on other platforms
-// (bgfx::requestScreenShot is used there).
+// frame the renderer just rendered; the blit copies it 1:1 to the swap
+// chain's back buffer, so it is exactly the frame about to be presented)
+// back into `out` as RGBA rows, top to bottom (w*h*4 bytes at most).
+// Returns the number of bytes written, or -1 on error / on other platforms
+// (the renderer takes a Skia image snapshot there).
 int uiWindowReadBackbuffer(uint32_t w, uint32_t h, void* out, uint32_t outSize);
 
 void uiShutdown(void);

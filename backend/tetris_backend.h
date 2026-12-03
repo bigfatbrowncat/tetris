@@ -5,7 +5,7 @@
 //  and the game's own key repeater (the system's key auto-repeat is not
 //  used: the UI layer reports key down/up, and the game decides when a
 //  held key repeats).
-//  No bgfx, no windowing, no OS-specific code. The frontend drives it:
+//  No rendering, no windowing, no OS-specific code. The frontend drives it:
 //  keyDown/keyUp + update(dt) each frame, and reads state() to render.
 // ============================================================================
 #pragma once

@@ -6,20 +6,21 @@
 //  creation, event pumping, key mapping, and the platform part of the
 //  renderer (the concrete tetris::platform::<os>::Renderer behind the
 //  common tetris::frontend::Renderer).
-//  Game logic is the backend (libtetrisback); the bgfx game loop and the
+//  Game logic is the backend (libtetrisback); the Skia game loop and the
 //  common renderer are the frontend (libtetrisfront). This file only wires
 //  UI events into the frontend.
 //
 //  Two frontend modes:
-//    - Threaded (macOS): a dedicated game thread owns bgfx (init/frame/
-//      shutdown); the UI thread pumps events and must never call
-//      bgfx::renderFrame(). The renderer presents to the window directly.
+//    - Threaded (macOS): a dedicated game thread owns the renderer
+//      (init/frame/shutdown); the UI thread pumps events and must never
+//      render. The renderer presents to the window directly (Metal).
 //    - Callback (Linux, both X11 and Wayland): the UI layer is a GtkGLArea
 //      (the glsync design). The game runs on the UI thread inside the GL
 //      area's render callback — once per displayed frame, paced by the
-//      compositor's frame clock. bgfx (the OpenGL/EGL backend, single-
-//      threaded) renders the scene into a shared GL texture; the UI layer
-//      presents it as a full-frame quad. No CPU copy anywhere.
+//      compositor's frame clock. Skia (headless Vulkan, single-threaded)
+//      renders the scene into an offscreen image; the UI layer imports it
+//      per frame (dma-buf) and presents it as a full-frame quad in the GL
+//      area. No CPU copy anywhere.
 //
 //  Controls:
 //    Arrow keys / A D : move left / right
@@ -100,8 +101,9 @@ int main() {
 
     if (window->offscreen) {
         // Linux GL area path: the game runs on this (UI) thread, driven from
-        // the GL area's render callback. bgfx is single-threaded and must be
-        // initialized on this thread before the first callback renders.
+        // the GL area's render callback. The renderer is single-threaded and
+        // must be initialized on this thread before the first callback
+        // renders.
         if (!frontend.init(window)) {
             fprintf(stderr, "[tetris] renderer init failed\n");
             uiShutdown();
@@ -117,7 +119,7 @@ int main() {
         }
         frontend.shutdownNow();
     } else {
-        // macOS: a dedicated game thread owns bgfx; the UI thread pumps
+        // macOS: a dedicated game thread owns the renderer; the UI thread pumps
         // events and resizes the canvas synchronously (canvas and window land
         // in the same frame).
         std::thread gameThread(&TetrisFrontend::run, &frontend, window);

@@ -1,19 +1,20 @@
 // ============================================================================
-//  TetrisFrontend — the bgfx-based frontend.
+//  TetrisFrontend — the Skia-based frontend.
 //  ---------------------------------------------------------------------------
 //  Owns the game loop: drives a TetrisBackend and a Renderer. Two modes:
 //
 //  Threaded (macOS): run() runs the loop on a dedicated (API) thread; the UI
-//  thread pushes logical keys and window size and polls done(). bgfx spawns
-//  its own internal render thread (bgfx::renderFrame is never called before
-//  bgfx::init).
+//  thread pushes logical keys and window size and polls done(). The Skia
+//  renderer draws inline on the game thread (there is no separate render
+//  thread to coordinate with).
 //
-//  Callback (Linux GTK GL area): the game runs on the UI thread, driven from
-//  the GL area's render callback (paced by the compositor's frame clock).
-//  init() prepares bgfx single-threaded (bgfx::renderFrame is latched before
-//  bgfx::init, on the UI thread), frame() runs one update+render iteration
-//  inside the callback, and shutdownNow() tears everything down. The two
-//  communicate through atomics and a small mutex-guarded key queue.
+//  Callback (Linux GTK GL area, Windows composition window): the game runs
+//  on the UI thread, driven from the GL area's render callback (Linux, paced
+//  by the compositor's frame clock) or uiPumpEvents (Windows, paced by the
+//  vsync present). init() prepares the renderer single-threaded on the UI
+//  thread, frame() runs one update+render iteration inside the callback, and
+//  shutdownNow() tears everything down. The two communicate through atomics
+//  and a small mutex-guarded key queue.
 //
 //  This class is platform-agnostic: all the platform-specific rendering
 //  lives in the platform modules (platform/<os>/renderer.{h,cpp}, which
@@ -45,12 +46,14 @@ public:
 
     // --- threaded mode (macOS) ---------------------------------------------
     // Run the game loop on the calling thread.
-    // win: native window data from the UI layer (handle + bgfx platform type).
+    // win: native window data from the UI layer (window handle +
+    // platform context handles for the renderer's platformInit).
     void run(const UiWindow* win);
 
-    // --- callback mode (Linux GTK GL area) ---------------------------------
+    // --- callback mode (Linux GTK GL area, Windows) ------------------------
     // Initialize the renderer on the calling (UI) thread. Must be called
-    // before frame(); bgfx is then driven single-threaded from that thread.
+    // before frame(); the renderer is then driven single-threaded from that
+    // thread.
     bool init(const UiWindow* win);
     // One game iteration: update + render + endFrame. Called from the GL
     // area's render callback (the UI thread) with the new pixel size.
@@ -65,11 +68,12 @@ public:
     // game's own repeater (TetrisBackend) decides when a held key repeats.
     void pushKey(TetrisBackend::Key k, bool down);
     // Update the target pixel size (non-blocking, threaded mode). If it
-    // changed, the game thread is woken so it resets bgfx + renders the new
-    // size on its next iteration.
+    // changed, the game thread is woken so it resizes the renderer + renders
+    // the new size on its next iteration.
     void setWindowSize(uint32_t pixelW, uint32_t pixelH);
-    // Force the game thread to reset bgfx to (pixelW, pixelH) and submit one
-    // frame, blocking the caller until that frame has actually been presented
+    // Force the game thread to resize the renderer to (pixelW, pixelH) and
+    // submit one frame, blocking the caller until that frame has actually
+    // been presented
     // (threaded mode: the canvas must land in the same frame as the window
     // resize).
     void repaintSynchronous(uint32_t pixelW, uint32_t pixelH);
@@ -99,8 +103,9 @@ private:
     std::mutex m_shutdownMutex;
     std::condition_variable m_shutdownCv;
     bool m_uiShutdown{false};
-    // Wakes the game thread immediately on a resize so bgfx::reset() runs in
-    // the same frame as the window resize (avoids a visible gap while the old,
+    // Wakes the game thread immediately on a resize so the renderer's resize
+    // runs in the same frame as the window resize (avoids a visible gap while
+    // the old,
     // smaller buffer is still up). The game thread waits on this with a 16 ms
     // timeout, so normal frame pacing is unchanged.
     std::mutex m_frameMutex;

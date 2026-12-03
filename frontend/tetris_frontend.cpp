@@ -25,8 +25,8 @@ void TetrisFrontend::setWindowSize(uint32_t w, uint32_t h) {
     const uint32_t oldH = m_pxH.load();
     m_pxW.store(w);
     m_pxH.store(h);
-    // Wake the game thread so it can run bgfx::reset() this frame, keeping the
-    // canvas in sync with the window resize (no one-frame gap / stray line).
+    // Wake the game thread so it can resize the renderer this frame, keeping
+    // the canvas in sync with the window resize (no one-frame gap / stray line).
     if (w != oldW || h != oldH) {
         m_resizePending.store(true);
         m_frameCv.notify_all();
@@ -116,8 +116,9 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
     m_repaintCv.notify_all();
     ++m_frameNo;
 
-    if (m_shotFrame > 0 && m_frameNo == m_shotFrame)
+    if (m_shotFrame > 0 && m_frameNo == m_shotFrame) {
         m_renderer->requestScreenShot(m_shotPath);
+    }
 
     if (m_smokeFrames > 0 && --m_smokeFrames == 0) m_stop.store(true);
 }
@@ -159,13 +160,14 @@ void TetrisFrontend::run(const UiWindow* win) {
         std::unique_lock<std::mutex> lock(m_shutdownMutex);
         m_shutdownCv.wait(lock, [this] { return m_uiShutdown; });
     }
-    // bgfx::shutdown() signals and joins its internal render thread; after
-    // this returns no bgfx thread is left running.
+    // The renderer teardown releases its GPU resources and drains any
+    // outstanding GPU work; after this returns nothing of the renderer is
+    // left running.
     m_renderer->shutdown();
     m_done.store(true);
 }
 
-// --- callback mode (Linux GTK GL area) --------------------------------------
+// --- callback mode (Linux GTK GL area, Windows) ------------------------------
 
 bool TetrisFrontend::init(const UiWindow* win) {
     return start(win);
