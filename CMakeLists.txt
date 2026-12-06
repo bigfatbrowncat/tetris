@@ -127,10 +127,13 @@ if(NOT SKIA_LIBS)
     message(FATAL_ERROR "No Skia static libraries found in ${SKIA_OUT_DIR}")
 endif()
 
-# The GNU/Clang linkers need the group for the circular dependencies between
-# the Skia static libraries; MSVC takes the .lib paths as-is.
+# The circular dependencies between the Skia static libraries need either a
+# linker group (GNU ld) or a repeated library list (macOS ld64 has no
+# --start-group); MSVC takes the .lib paths as-is.
 if(MSVC)
     set(SKIA_LINK_LIBS ${SKIA_LIBS})
+elseif(APPLE)
+    set(SKIA_LINK_LIBS ${SKIA_LIBS} ${SKIA_LIBS} ${SKIA_LIBS})
 else()
     set(SKIA_LINK_LIBS -Wl,--start-group ${SKIA_LIBS} -Wl,--end-group)
 endif()
@@ -147,6 +150,8 @@ if(APPLE)
         "-framework Cocoa"
         "-framework QuartzCore"
         "-framework Metal")
+    # z: Skia is built with skia_use_system_zlib (libpng/freetype/dng use it).
+    set(FRONTEND_EXTRA_LIBS z)
 elseif(WIN32)
     set(UI_SOURCES platform/win32/window.cpp)
     set(FRONTEND_PLATFORM_SOURCES platform/win32/renderer.cpp)

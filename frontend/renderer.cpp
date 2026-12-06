@@ -332,7 +332,21 @@ void Renderer::endFrame() {
     // With flush() alone the Vulkan queue was only submitted by Skia's internal
     // 100-render-pass safety cap (kMaxRenderPassesBeforeFlush), so the scene image
     // (and its dma-buf) updated once per ~100 frames instead of every frame.
-    if (m_gr) m_gr->flushAndSubmit();
+    static uint32_t s_endFrameCount = 0;
+    static bool s_abandonedLogged = false;
+    if (m_gr) {
+        auto fr = m_gr->flushAndSubmit();
+        ++s_endFrameCount;
+        if (!fr.fSuccess) {
+            fprintf(stderr, "[tetris] endFrame #%u: flushAndSubmit FAILED\n",
+                    s_endFrameCount);
+        }
+        if (m_gr->abandoned() && !s_abandonedLogged) {
+            s_abandonedLogged = true;
+            fprintf(stderr, "[tetris] endFrame #%u: context ABANDONED\n",
+                    s_endFrameCount);
+        }
+    }
     platformPresentFrame();
 }
 
@@ -347,19 +361,26 @@ void Renderer::requestScreenShot(const char* path) {
 }
 
 void Renderer::platformRequestScreenShot(const char* path) {
+    // Default capture: read the surface back through Skia. Correct for the
+    // offscreen-image platforms (headless Vulkan on Linux). The Metal
+    // platform OVERRIDES this — reading the drawable render target through
+    // Skia's readPixels flushes it through the drawing manager, and any
+    // failure there abandons the whole GrDirectContext (black screen after),
+    // so Metal reads its drawable texture back with its own blit instead.
     if (!m_surface) { fprintf(stderr, "[tetris] screenshot: no surface\n"); return; }
     sk_sp<SkImage> snap = m_surface->makeImageSnapshot();
     if (!snap) { fprintf(stderr, "[tetris] screenshot: makeImageSnapshot() null\n"); return; }
-    SkImageInfo info = SkImageInfo::MakeN32Premul(snap->width(), snap->height(),
-                                                 SkColorSpace::MakeSRGB());
+    SkImageInfo info = snap->imageInfo();
     std::vector<uint8_t> px((size_t)info.width() * info.height() * 4);
     if (!snap->readPixels(info, px.data(), info.minRowBytes(), 0, 0)) {
         fprintf(stderr, "[tetris] screenshot: readPixels failed\n");
         return;
     }
-    // The readback buffer is kN32 (kBGRA_8888) — its bytes are B,G,R,A.
+    // kBGRA_8888 and kN32 are both B,G,R,A bytes on little-endian.
+    const bool bgra = info.colorType() == kBGRA_8888_SkColorType ||
+                      info.colorType() == kN32_SkColorType;
     writeBmp(path, (uint32_t)info.width(), (uint32_t)info.height(),
-             (uint32_t)info.width() * 4, px.data(), /*yflip=*/false, /*isBgra=*/true);
+             (uint32_t)info.width() * 4, px.data(), /*yflip=*/false, /*isBgra=*/bgra);
 }
 
 // y0 = bottom, y1 = top (world y grows up). v grows down in the texture.

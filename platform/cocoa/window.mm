@@ -1,5 +1,8 @@
 // Cocoa implementation of the platform-neutral UI layer (ui/window.h).
 #import <Cocoa/Cocoa.h>
+#import <Metal/Metal.h>
+#import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CAConstraintLayoutManager.h>
 #include <mutex>
 #include <deque>
 #include <atomic>
@@ -10,6 +13,7 @@
 static NSApplication* s_app = nil;
 static NSWindow* s_window = nil;
 static id s_delegate = nil;
+static id s_appLaunchDelegate = nil;
 static UiWindow s_uiWindow = {UI_NWH_DEFAULT, nullptr};
 static std::atomic<bool> s_quit{false};
 static std::mutex s_keyMutex;
@@ -116,6 +120,19 @@ void uiInit(void) {
     [appMenu addItemWithTitle:@"Quit Tetris" action:@selector(terminate:) keyEquivalent:@"q"];
     [appItem setSubmenu:appMenu];
     [s_app setMainMenu:mainMenu];
+
+    // We pump events manually (nextEventMatchingMask, see uiPumpEvents)
+    // instead of [NSApp run] — so finish the launch explicitly, exactly what
+    // [NSApp run] does first (the app must be fully launched before it starts
+    // processing events).
+    //
+    // [NSApp run] itself is NOT usable here: the sk_app pattern (a delegate
+    // calling [NSApp stop:nil] in applicationDidFinishLaunching:) does not
+    // reliably return on this OS/session — verified with diag/runprobe: the
+    // notification fires, stop: is called, yet [NSApp run] never returns. A
+    // hang in uiInit would leave the game without a window and without a way
+    // to quit.
+    [s_app finishLaunching];
 }
 
 const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
@@ -145,6 +162,45 @@ const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
     s_delegate = [[TetrisWinDelegate alloc] init];
     [s_window setDelegate:s_delegate];
 
+    // --- The Metal presentation layer, created and installed HERE, on the
+    // MAIN thread, BEFORE the window is shown.
+    // diag/metaltest3 (a per-variable bisection against a known-green
+    // control window) proved that a CAMetalLayer which is (a) created off
+    // the main thread, or (b) installed from a dispatch_async main-queue
+    // block (with or without an explicit CATransaction commit), is NEVER
+    // composited into the window: every presented frame is skipped
+    // (presentedTime 0) and the window stays black, even though the
+    // drawable textures fill up fine. The control's pattern — layer created
+    // and attached by direct calls on the main thread — presents. The
+    // renderer (game thread) picks the layer up from the content view in
+    // platformInit; it only draws into it and presents.
+    // Layer properties mirror the old platformInit (the 'props' bisection
+    // phase proved them harmless): backing-scale contents, drawableSize in
+    // device pixels, vsync, constraint layout, TopLeft contents gravity,
+    // the window's colorspace. framebufferOnly stays NO (the default): the
+    // screenshot readback blits the drawable texture into a buffer, and
+    // Metal forbids blit SOURCES that are framebuffer-only.
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    if (device != nil) {
+        CAMetalLayer* layer = [CAMetalLayer layer];
+        [layer setDevice:device];
+        [layer setPixelFormat:MTLPixelFormatBGRA8Unorm];
+        [layer setContentsScale:[s_window backingScaleFactor]];
+        [layer setDrawableSize:CGSizeMake(w * [s_window backingScaleFactor],
+                                          h * [s_window backingScaleFactor])];
+        [layer setDisplaySyncEnabled:YES];
+        [layer setLayoutManager:[CAConstraintLayoutManager layoutManager]];
+        [layer setAutoresizingMask:kCALayerWidthSizable | kCALayerHeightSizable];
+        [layer setContentsGravity:kCAGravityTopLeft];
+        if (s_window.colorSpace)
+            [layer setColorspace:s_window.colorSpace.CGColorSpace];
+        // Opt the content view into layer-backing: this makes its
+        // layerContentsPlacement = TopLeft (set above) take effect.
+        [view setWantsLayer:YES];
+        [view setLayer:layer];
+        layer.frame = view.bounds;
+    }
+
     [s_window makeKeyAndOrderFront:s_app];
     [s_window makeFirstResponder:view];
     [s_app activateIgnoringOtherApps:YES];
@@ -156,13 +212,17 @@ const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
 }
 
 void uiPumpEvents(double timeoutSec) {
-    NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
-    NSEvent* e;
-    while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny
-                                   untilDate:deadline
-                                      inMode:NSDefaultRunLoopMode
-                                    dequeue:YES]) != nil) {
-        [NSApp sendEvent:e];
+    // One autorelease pool per pump turn (the reference drains per
+    // iteration; main() has no pool of its own under MRC).
+    @autoreleasepool {
+        NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:timeoutSec];
+        NSEvent* e;
+        while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny
+                                       untilDate:deadline
+                                          inMode:NSDefaultRunLoopMode
+                                        dequeue:YES]) != nil) {
+            [NSApp sendEvent:e];
+        }
     }
 }
 

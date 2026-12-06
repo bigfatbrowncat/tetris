@@ -152,9 +152,10 @@ protected:
     // present the drawable).
     virtual void platformPresentFrame() {}
     // Block until the frame submitted by the preceding endFrame() has been
-    // presented to the native surface (the Metal queue's waitUntilCompleted;
-    // a no-op when the UI layer's present is the sync — the Linux blit, the
-    // Windows swap chain Present).
+    // presented to the native surface (the Metal path commits an empty
+    // command buffer after the draws and waits for it; a no-op when the UI
+    // layer's present is the sync — the Linux blit, the Windows swap chain
+    // Present).
     virtual void platformSyncPresent() {}
     // Screenshot capture: read the surface back and write the BMP. Overridden
     // on Windows (the UI layer's scene-texture readback, the same texture
