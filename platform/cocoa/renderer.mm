@@ -200,31 +200,6 @@ void Renderer::platformPresentFrame() {
         return;
     }
     [cb presentDrawable:d];
-    // TEMP DIAGNOSTIC (remove once presentation is confirmed on the user's
-    // display): does the drawable actually land on the display? presentedTime
-    // is 0 iff the frame was skipped (never composited).
-    static int s_presCount = 0;
-    static int s_seenOnScreen = 0;
-    const NSUInteger did = d.drawableID;
-    [d addPresentedHandler:^(id<MTLDrawable> dd) {
-        const double t = (double)dd.presentedTime;
-        if (s_presCount < 10)
-            fprintf(stderr, "[tetris][diag] PRESENTED drawableID=%lu "
-                            "presentedTime=%.4f\n",
-                    (unsigned long)dd.drawableID, t);
-        if (t > 0.0) s_seenOnScreen = 1;
-    }];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
-        if (s_presCount < 5)
-            fprintf(stderr, "[tetris][diag] present-cb completed "
-                            "drawableID=%lu status=%d\n",
-                    (unsigned long)did, (int)[buffer status]);
-        if (s_presCount == 30 && !s_seenOnScreen)
-            fprintf(stderr, "[tetris][diag] WARNING: 30 frames presented but "
-                            "all skipped (presentedTime=0) — the layer is not "
-                            "being composited into the window\n");
-        s_presCount++;
-    }];
     [cb commit];
     [d release];
 }
