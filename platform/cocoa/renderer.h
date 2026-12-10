@@ -16,10 +16,11 @@
 //  (every presented frame is skipped, the window stays black), so the
 //  game-thread platformInit only picks the layer up from the content view
 //  ([view layer]) and reads its device; it never creates or installs it.
-//  The view's layerContentsPlacement = TopLeft (set in uiCreateWindow
-//  before the layer exists) pins the last presented frame top-left while a
-//  resize is in flight; the synchronous repaint (windowDidResize ->
-//  frame-sync callback) replaces it within a frame.
+//  While a resize is in flight (the new-size present has not landed yet),
+//  the layer's PERMANENT kCAGravityResizeAspect (set in uiCreateWindow)
+//  scales the last presented frame to the new bounds (aspect fit, centered);
+//  the synchronous repaint (windowDidResize -> frame-sync callback)
+//  replaces it within a frame.
 //
 //  Per frame (platformPrepareView): the layer's next drawable is acquired
 //  (triple-buffered) and its texture is wrapped as the Skia render surface
@@ -34,6 +35,16 @@
 //  implements addCompletedHandler: / waitUntilCompleted: — only command
 //  buffers do; all completion sync goes through them.)
 //
+//  Synchronous resize (windowDidResize -> frame-sync callback ->
+//  TetrisFrontend::repaintSynchronous): the new-size frame is presented by
+//  the UI (main) thread, INSIDE the resize CATransaction, with
+//  presentsWithTransaction (uiPresentFrame in the .mm) — the drawable then
+//  commits with the window's new bounds, in the same refresh. With the
+//  default presentsWithTransaction = NO the Metal present lands
+//  "asynchronously to normal layer updates" (CAMetalLayer docs): one frame
+//  after the bounds change — the one-frame "old content at the new size"
+//  flicker on zoom/restore.
+//
 //  The scene construction and the draw flow are the base class
 //  (frontend/renderer.{h,cpp}); this file implements only the platform hooks
 //  and the frontend's createRenderer() factory for this platform.
@@ -42,6 +53,9 @@
 
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+
+#include <condition_variable>
+#include <mutex>
 
 #include "frontend/renderer.h"
 
@@ -55,6 +69,11 @@ private:
     void platformPrepareView() override;
     void platformPresentFrame() override;
     void platformSyncPresent() override;
+    // Synchronous-resize handoff (see the .mm): the game thread stashes the
+    // frame's drawable after the flush (platformPresentFrame) and the UI
+    // thread presents it inside the resize transaction (uiPresentFrame);
+    // platformSyncPresent waits for that present.
+    void uiPresentFrame() override;
     // Metal screenshot: read the current frame's drawable texture back with a
     // blit on the shared command queue (see the .mm for why we avoid Skia's
     // readPixels here).
@@ -82,6 +101,19 @@ private:
     // platformPrepareView, released there (the previous frame's) and in
     // platformShutdown.
     id<CAMetalDrawable> m_shotDrawable = nil;
+    // --- Synchronous-resize handoff (the frame must be presented by the UI
+    // thread, inside the resize CATransaction — see uiPresentFrame in the
+    // .mm): the in-flight synchronous frame is marked by the base class's
+    // m_syncResizeFrame (game thread only: set by doFrame, consumed by
+    // platformPresentFrame / platformSyncPresent on the same thread).
+    // m_syncDrawable is the frame's drawable, stashed by platformPresentFrame
+    // for the UI thread; m_syncReady / m_syncDone are the handshake flags,
+    // guarded by m_syncMutex (signaled on m_syncCv).
+    id<CAMetalDrawable> m_syncDrawable = nil;
+    std::mutex          m_syncMutex;
+    std::condition_variable m_syncCv;
+    bool                m_syncReady    = false;  // drawable stashed; UI should present
+    bool                m_syncDone     = false;  // UI has presented (or nothing to present)
 };
 
 }  // namespace tetris::platform::cocoa

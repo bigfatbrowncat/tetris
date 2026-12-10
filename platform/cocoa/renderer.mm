@@ -7,8 +7,10 @@
 // presents the drawable from ITS completion handler (serial queue: it runs
 // after the draws). syncPresent (the UI thread's synchronous repaint on
 // resize) commits an empty command buffer and waits for it; the present may
-// land marginally after the wait, which the layer's TopLeft contents
-// placement hides (same behavior as the old bgfx path).
+// land marginally after the wait — the layer's PERMANENT ResizeAspect
+// contents gravity makes a late present a centered, letterboxed fit of the
+// previous frame (the window background fills the bars), never a
+// corner-pinned one.
 //
 // macOS 26 / Metal 4: the command-queue class (AGXG17XFamilyCommandQueue)
 // no longer implements addCompletedHandler: / waitUntilCompleted: — only
@@ -17,6 +19,7 @@
 #include "renderer.h"
 
 #include "ui/window.h"
+#include "fs_transition.h"  // g_fsPhase: full-screen transition in flight?
 
 #include <Cocoa/Cocoa.h>
 
@@ -29,6 +32,7 @@
 #include <SkColorSpace.h>
 #include <SkImageInfo.h>
 
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -89,8 +93,8 @@ bool Renderer::platformInit(const UiWindow* win) {
     m_nsWindow = [window retain];
 
     // The layer's properties (device, pixel format, contentsScale,
-    // drawableSize in device pixels, vsync, constraint layout, TopLeft
-    // contents gravity, the window's colorspace) are all set in
+    // drawableSize in device pixels, vsync, constraint layout, the PERMANENT
+    // ResizeAspect contents gravity, the window's colorspace) are all set in
     // uiCreateWindow, where the layer is created and attached.
     // framebufferOnly stays NO (the default there): the screenshot readback
     // blits the drawable texture into a buffer, and Metal forbids blit
@@ -115,6 +119,9 @@ void Renderer::platformShutdown() {
     // drawable alive until its handler runs, so these refs can be dropped.
     m_drawable = nil;
     m_shotDrawable = nil;
+    // A synchronous resize that raced the shutdown may have left a drawable
+    // stashed for the (now gone) UI present — drop it.
+    m_syncDrawable = nil;
     m_metalLayer = nil;
     m_nsWindow = nil;
     m_mtlQueue = nil;
@@ -138,9 +145,37 @@ void Renderer::platformPrepareView() {
     // drawable is available the frame is skipped — m_surface stays null and
     // the base render() returns false, the last presented frame stays on
     // screen.
+    if (!m_syncResizeFrame && g_fsPhase.load() != 0) {
+        // A full-screen transition is in flight: freeze the presentation —
+        // no nextDrawable (the pool would starve) and no draw into the
+        // previous frame's texture (it is still in flight). The layer keeps
+        // its last presented frame, which is the same content the
+        // transition's snapshot window shows (window.mm's block comment
+        // (a)) — so when the snapshot is swapped for the live window at the
+        // animation's end, the visible frame is unchanged (seamless swap).
+        // The synchronous transition-end repaint is m_syncResizeFrame and is
+        // NOT gated (it must render and hand its drawable to
+        // uiPresentFrame).
+        m_surface.reset();
+        return;
+    }
     m_surface.reset();
     m_drawable = [m_metalLayer nextDrawable];
     if (m_drawable == nil) return;
+    // Diagnostic ([tetris][fs]): log when the swap-chain (drawable) size
+    // changes, to correlate the Metal resize with the window/transition
+    // events in window.mm's log.
+    {
+        static CGSize s_lastDrawSize = CGSizeZero;
+        const CGSize ds = CGSizeMake(m_drawable.texture.width,
+                                     m_drawable.texture.height);
+        if (ds.width != s_lastDrawSize.width || ds.height != s_lastDrawSize.height) {
+            s_lastDrawSize = ds;
+            fprintf(stderr, "[tetris][fs] drawable size %lux%lu t=%.4f\n",
+                    (unsigned long)ds.width, (unsigned long)ds.height,
+                    CACurrentMediaTime());
+        }
+    }
     // Keep this frame's drawable alive for a same-frame screenshot readback:
     // platformPresentFrame hands m_drawable to the present handler (and nils
     // it), but the screenshot runs after the present, so it needs its own
@@ -188,6 +223,32 @@ void Renderer::platformPresentFrame() {
     // Metal-internal thread, after the buffer already finished) gets the
     // frame SKIPPED by the display: the drawable is drawn into, the present
     // "succeeds", yet presentedTime stays 0 and the window stays dark.
+    if (m_syncResizeFrame) {
+        // Synchronous resize: the UI thread is blocked in
+        // repaintSynchronous, still inside the resize CATransaction — and
+        // this frame must be presented THERE (uiPresentFrame, with
+        // presentsWithTransaction), so the new-size drawable commits with
+        // the window's new bounds in the same transaction (same refresh).
+        // A game-thread present would instead land on its own refresh —
+        // one frame AFTER the bounds change: the one-frame "old content at
+        // the new size" flicker on zoom/restore. Hand the drawable over and
+        // signal the UI thread; platformSyncPresent waits for its present.
+        if (m_drawable == nil) {
+            // No drawable (swap-queue backlog / a failed surface wrap):
+            // nothing to present — complete the handshake so neither thread
+            // blocks.
+            std::lock_guard<std::mutex> lk(m_syncMutex);
+            m_syncDone = true;
+        } else {
+            id<CAMetalDrawable> d = [m_drawable retain];
+            m_syncDrawable = d;   // hand the reference over (MRC retains d)
+            m_drawable = nil;     // drop the original
+            std::lock_guard<std::mutex> lk(m_syncMutex);
+            m_syncReady = true;
+        }
+        m_syncCv.notify_all();
+        return;
+    }
     if (m_drawable == nil) return;
     // MRC: the command buffer holds its own reference to the drawable while
     // pending — Skia's reference releases its ref right after commit — so
@@ -204,7 +265,136 @@ void Renderer::platformPresentFrame() {
     [d release];
 }
 
+void Renderer::uiPresentFrame() {
+    // UI (main) thread, called from repaintSynchronous INSIDE the resize
+    // CATransaction (windowDidResize:) — and from the main loop's next pump
+    // after a full-screen transition (fsFinishTransition no longer repaints
+    // itself — see window.mm: the main thread must not block while a
+    // transition is closing). Wait for the game thread to have flushed this
+    // frame (and stashed its drawable), then present the drawable FROM HERE.
+    // Every wait here is bounded (2 s) and the timeout releases the game
+    // thread (m_syncDone) — a stall drops a frame, it never wedges a thread. For a NORMAL resize the present is tied to
+    // THIS transaction (presentsWithTransaction, see the flag set below):
+    // it goes to the screen with the same commit that carries the window's
+    // new bounds — the new-size content and the frame change land in the
+    // same refresh (CAMetalLayer: "When true, changes to the MTL content
+    // are sent to the screen via the standard CATransaction mechanisms";
+    // with the default NO they appear "asynchronously to normal layer
+    // updates" — the flicker we are fixing). The transition-end present is
+    // NOT tied (the space switch would hold the transaction).
+    //
+    // Deliberately NO waitUntilScheduled around the present (the generic
+    // recipe for this has one): with a transaction-tied present the buffer
+    // is only "scheduled" when THIS transaction commits, and that happens
+    // only after the resize handler returns — waiting for it in here would
+    // deadlock. The commit is enough: on the serial queue the present runs
+    // after the draw command buffer, and the transaction commit is the sync
+    // point.
+    //
+    // The presentsWithTransaction window is microseconds (set, commit,
+    // unset) on the MAIN thread — the thread that created and installed
+    // this layer; the present itself stays a plain [cb presentDrawable:] +
+    // commit on the serial queue, exactly like the normal path.
+    id<CAMetalDrawable> d = nil;
+    {
+        std::unique_lock<std::mutex> lk(m_syncMutex);
+        // Far beyond a synchronous frame; a timeout means the game thread
+        // stalled (a resize racing the quit, or a nextDrawable that is
+        // waiting out the space switch) — bail without presenting.
+        if (!m_syncCv.wait_for(lk, std::chrono::seconds(2),
+                               [this] { return m_syncReady || m_syncDone; })) {
+            static bool s_timeoutLogged = false;
+            if (!s_timeoutLogged) {
+                s_timeoutLogged = true;
+                fprintf(stderr, "[tetris] uiPresentFrame: game loop did not "
+                                "flush the resize frame within 2 s (timeout)\n");
+            }
+            // Fail-safe: the game thread's platformSyncPresent waits for
+            // m_syncDone, and we will never present this frame — without
+            // this signal it would wait FOREVER here, and the next
+            // repaintSynchronous would then wedge the UI thread in its
+            // bookkeeping wait (the stuck two-space state). Setting it drops
+            // this frame (the layer keeps its last presented one) and lets
+            // the game thread proceed.
+            m_syncDone = true;
+            m_syncCv.notify_all();
+            return;
+        }
+        if (m_syncReady) {
+            // Take the stashed drawable. The game thread cannot drop
+            // m_syncDrawable before m_syncDone (it waits for it), so the
+            // retain is safe.
+            m_syncReady = false;
+            d = [m_syncDrawable retain];
+        }
+    }
+    if (d == nil) return;  // no drawable this frame; the handshake is done
+    fprintf(stderr, "[tetris][fs] uiPresentFrame %lux%lu t=%.4f\n",
+            (unsigned long)d.texture.width, (unsigned long)d.texture.height,
+            CACurrentMediaTime());
+    // Tie this present to the caller's CATransaction for a NORMAL resize
+    // (g_fsPhase == 0): that is the "new-size content and new bounds in the
+    // same refresh" flicker fix. By the time this runs, g_fsPhase is 0 in
+    // every case — the windowDidResize path (normal resize) and the main
+    // loop's pump that repaints after a transition (fsFinishTransition no
+    // longer repaints itself) — so the present is tied to the pump's /
+    // resize's implicit transaction. Even if the space switch is still
+    // holding that transaction, the main thread does NOT block: commit()
+    // returns immediately and the drawable simply waits in the queue for the
+    // transaction's commit, so the frame lands with the switch — no stall
+    // (fix-macos-fullscreen-exit-hang.md, cause 3). If a sync present ever
+    // runs while a transition is still in flight, the check below leaves it
+    // UNTIED, as it used to.
+    m_metalLayer.presentsWithTransaction = (g_fsPhase.load() == 0);
+    id<MTLCommandBuffer> cb = [m_mtlQueue commandBuffer];
+    if (cb != nil) {
+        [cb presentDrawable:d];
+        [cb commit];
+    }
+    // Restore the AMBIENT value: NO. window.mm owns the flag for the whole
+    // transition (fsBeginTransition); this only undoes the one-present tie
+    // above.
+    m_metalLayer.presentsWithTransaction = NO;
+    {
+        std::lock_guard<std::mutex> lk(m_syncMutex);
+        m_syncDone = true;
+    }
+    m_syncCv.notify_all();
+    [d release];
+}
+
 void Renderer::platformSyncPresent() {
+    if (m_syncResizeFrame) {
+        // The UI thread presents this frame inside the resize transaction
+        // (uiPresentFrame): wait for its present to be committed, then drop
+        // the stashed drawable (the present command buffer holds its own
+        // reference while it is pending).
+        {
+            std::unique_lock<std::mutex> lk(m_syncMutex);
+            // BOUNDED: a block here forever would wedge this (game) thread,
+            // and the next repaintSynchronous would then wedge the UI thread
+            // behind it — the stuck two-space state. The UI side signals
+            // m_syncDone even when it gives up (its own 2 s timeout), so a
+            // timeout here means the UI thread is gone for good (a quit);
+            // drop the frame and reset the handshake (the layer keeps its
+            // last presented frame).
+            if (!m_syncCv.wait_for(lk, std::chrono::seconds(3),
+                                   [this] { return m_syncDone; })) {
+                static bool s_timeoutLogged = false;
+                if (!s_timeoutLogged) {
+                    s_timeoutLogged = true;
+                    fprintf(stderr, "[tetris] platformSyncPresent: UI present "
+                                    "did not arrive within 3 s (timeout)\n");
+                }
+                m_syncReady = false;
+            }
+            m_syncDone = false;
+            m_syncDrawable = nil;  // MRC: releases the stashed reference
+                                   // (under the lock: the UI's grab of it in
+                                   // uiPresentFrame is under this same lock)
+        }
+        return;
+    }
     // The UI thread is blocked here (windowDidResize's synchronous
     // repaint): wait for all previously submitted command buffers (the
     // draws AND the present) to complete — commit an empty command buffer

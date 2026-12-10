@@ -110,6 +110,21 @@ public:
     // Block until the frame submitted by the preceding endFrame() has been
     // presented to the native surface.
     void syncPresent();
+    // Mark the NEXT render()/endFrame() as a synchronous resize frame (the UI
+    // thread is blocked in repaintSynchronous waiting for exactly this frame
+    // to be presented). The platform hooks (m_syncResizeFrame, game thread
+    // only) then adapt: macOS moves the frame's present to the UI thread
+    // (uiPresentFrame) so it commits with the window's new bounds.
+    void setSyncResize(bool sync) { m_syncResizeFrame = sync; }
+    // Present the frame flushed by the preceding endFrame() FROM THE CALLER
+    // (the UI thread). macOS synchronous resize: the frame's drawable is
+    // presented inside the caller's CATransaction (the resize transaction),
+    // so the new-size content and the window's new bounds commit together —
+    // same refresh, no one-frame "old content at the new size" gap on zoom /
+    // restore. Blocks until the game thread has flushed the frame (or there
+    // was no drawable). No-op on the other platforms (their present already
+    // lands with the frame).
+    virtual void uiPresentFrame() {}
 
     // Ask for a screenshot (via the platform's capture path).
     void requestScreenShot(const char* path);
@@ -157,6 +172,10 @@ protected:
     // layer's present is the sync — the Linux blit, the Windows swap chain
     // Present).
     virtual void platformSyncPresent() {}
+    // The synchronous-resize hooks (setSyncResize / uiPresentFrame) are in
+    // the PUBLIC section above: the frontend (not the platform) drives them.
+    // m_syncResizeFrame (set by setSyncResize) is read by the platform hooks
+    // of the same frame (macOS: platformPresentFrame / platformSyncPresent).
     // Screenshot capture: read the surface back and write the BMP. Overridden
     // on Windows (the UI layer's scene-texture readback, the same texture
     // Skia rendered into).
@@ -172,6 +191,10 @@ protected:
     // platformPrepareView, released on resize and in shutdown).
     sk_sp<GrDirectContext> m_gr;
     sk_sp<SkSurface> m_surface;
+    // Set by setSyncResize() (game thread, before the synchronous frame's
+    // render()/endFrame()) and consumed by the platform hooks of that same
+    // frame; cleared by the frontend afterwards.
+    bool m_syncResizeFrame = false;
 
 private:
     // --- scene construction (all from the Snapshot; defined in renderer.cpp)

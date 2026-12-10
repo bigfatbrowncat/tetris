@@ -39,20 +39,43 @@ void TetrisFrontend::repaintSynchronous(uint32_t w, uint32_t h) {
     if (w == m_lastRenderedW.load() && h == m_lastRenderedH.load()) return;
     m_pxW.store(w);
     m_pxH.store(h);
-    // Wake the game thread so it renders this size right now, then block the
-    // caller (the UI thread, mid-resize) until that frame has been submitted.
-    // This guarantees the GL buffer resize lands before the toolkit commits the
-    // new window size, so both are presented in the same frame.
+    // Wake the game thread so it renders this size right now.
     // m_syncResize freezes the game (no gravity) for this repaint frame.
     m_syncResize.store(true);
     m_resizePending.store(true);
     m_frameCv.notify_all();
+    // Present the new-size frame FROM HERE (the UI thread) — macOS does it
+    // inside the resize CATransaction, so the new content and the window's
+    // new bounds commit together (same refresh; a game-thread present would
+    // land on its own refresh, one frame after the bounds change — the
+    // one-frame flicker on zoom/restore). No-op on the other platforms.
+    // Skipped when the loop is already gone (a resize racing the quit).
+    if (!m_loopDone.load()) m_renderer->uiPresentFrame();
+    // Then wait for the game thread's bookkeeping (m_lastRendered == the
+    // requested size), so the caller knows the buffer resize is committed
+    // before it returns (the toolkit commits the new window size right
+    // after, and both must be presented in the same frame).
     std::unique_lock<std::mutex> lock(m_repaintMutex);
-    m_repaintCv.wait(lock, [this, w, h] {
-        // m_loopDone: the game loop ended (quit) while we were waiting — a
-        // resize can race the shutdown; bail instead of blocking forever.
-        return (m_lastRenderedW.load() == w && m_lastRenderedH.load() == h) || m_loopDone.load();
-    });
+    // BOUNDED: a block here forever would wedge the UI thread (on macOS the
+    // caller is the main loop / a window event handler — a wedged main thread
+    // never processes the full-screen notifications that close the
+    // transition: the stuck two-space state). A timeout means the game
+    // thread stalled past the handshake's own timeouts; bail and let the
+    // next pump retry (the size is still mismatched, and every wait in the
+    // handshake is bounded, so it converges instead of deadlocking).
+    if (!m_repaintCv.wait_for(lock, std::chrono::seconds(3), [this, w, h] {
+            // m_loopDone: the game loop ended (quit) while we were waiting —
+            // a resize can race the shutdown; bail instead of blocking.
+            return (m_lastRenderedW.load() == w && m_lastRenderedH.load() == h)
+                || m_loopDone.load();
+        })) {
+        static bool s_timeoutLogged = false;
+        if (!s_timeoutLogged) {
+            s_timeoutLogged = true;
+            fprintf(stderr, "[tetris] repaintSynchronous: game loop did not "
+                            "confirm the resize within 3 s (timeout)\n");
+        }
+    }
 }
 
 void TetrisFrontend::requestStop() { m_stop.store(true); }
@@ -100,15 +123,20 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
     // synchronous resize repaint the game is frozen (the canvas is resizing).
     const bool syncResize = m_syncResize.exchange(false);
     if (!syncResize) m_backend.update(dt);
+    if (syncResize) m_renderer->setSyncResize(true);
 
     // Render.
     m_renderer->render(m_backend.state(), pixelW, pixelH);
     m_renderer->endFrame();
-    // On a synchronous resize, wait until this frame is actually presented
-    // (not merely submitted) before waking repaintSynchronous(): the UI
-    // thread commits the new window size immediately after, so the content
-    // buffer must already be up on the native surface (no white strip).
-    if (syncResize) m_renderer->syncPresent();
+    // On a synchronous resize, wait until this frame's present has been
+    // committed before waking repaintSynchronous(): on macOS the present is
+    // committed by the UI thread inside the resize transaction (uiPresentFrame
+    // below it), so the content lands in the same commit as the window's new
+    // size; on the other platforms the present already landed with the frame.
+    if (syncResize) {
+        m_renderer->syncPresent();
+        m_renderer->setSyncResize(false);
+    }
     // Record the size that was just presented so repaintSynchronous() can
     // wait for it (guarantees the buffer resize is committed).
     m_lastRenderedW.store(pixelW);
