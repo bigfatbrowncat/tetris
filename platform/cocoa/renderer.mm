@@ -146,16 +146,15 @@ void Renderer::platformPrepareView() {
     // the base render() returns false, the last presented frame stays on
     // screen.
     if (!m_syncResizeFrame && g_fsPhase.load() != 0) {
-        // A full-screen transition is in flight: freeze the presentation —
-        // no nextDrawable (the pool would starve) and no draw into the
-        // previous frame's texture (it is still in flight). The layer keeps
-        // its last presented frame, which is the same content the
-        // transition's snapshot window shows (window.mm's block comment
-        // (a)) — so when the snapshot is swapped for the live window at the
-        // animation's end, the visible frame is unchanged (seamless swap).
-        // The synchronous transition-end repaint is m_syncResizeFrame and is
-        // NOT gated (it must render and hand its drawable to
-        // uiPresentFrame).
+        // A full-screen transition is in flight: freeze the FREE-RUNNING
+        // presentation — no nextDrawable (the pool would starve) and no draw
+        // into the previous frame's texture (it is still in flight). The
+        // main loop's pump-driven synchronous repaints (m_syncResizeFrame —
+        // uiPumpEvents tracks the animating size into s_pxW/s_pxH) render
+        // through the animation instead, in BOTH directions (window.mm's
+        // block comment (d)). The layer's permanent kCAGravityResizeAspect
+        // only letterboxes a frame the pump could not render (e.g. a starved
+        // drawable during the space switch).
         m_surface.reset();
         return;
     }
@@ -267,11 +266,14 @@ void Renderer::platformPresentFrame() {
 
 void Renderer::uiPresentFrame() {
     // UI (main) thread, called from repaintSynchronous INSIDE the resize
-    // CATransaction (windowDidResize:) — and from the main loop's next pump
-    // after a full-screen transition (fsFinishTransition no longer repaints
-    // itself — see window.mm: the main thread must not block while a
-    // transition is closing). Wait for the game thread to have flushed this
-    // frame (and stashed its drawable), then present the drawable FROM HERE.
+    // CATransaction (windowDidResize:) — and from the main loop's pump: after
+    // a full-screen transition (fsFinishTransition no longer repaints itself
+    // — see window.mm: the main thread must not block while a transition is
+    // closing) AND through the whole ENTER/EXIT animations (uiPumpEvents
+    // tracks the animating size into s_pxW/s_pxH, so every pump repaints the
+    // window's current size — window.mm's block comment (d)). Wait for the
+    // game thread to have flushed this frame (and stashed its drawable), then
+    // present the drawable FROM HERE.
     // Every wait here is bounded (2 s) and the timeout releases the game
     // thread (m_syncDone) — a stall drops a frame, it never wedges a thread. For a NORMAL resize the present is tied to
     // THIS transaction (presentsWithTransaction, see the flag set below):
@@ -334,17 +336,18 @@ void Renderer::uiPresentFrame() {
             CACurrentMediaTime());
     // Tie this present to the caller's CATransaction for a NORMAL resize
     // (g_fsPhase == 0): that is the "new-size content and new bounds in the
-    // same refresh" flicker fix. By the time this runs, g_fsPhase is 0 in
-    // every case — the windowDidResize path (normal resize) and the main
-    // loop's pump that repaints after a transition (fsFinishTransition no
-    // longer repaints itself) — so the present is tied to the pump's /
-    // resize's implicit transaction. Even if the space switch is still
-    // holding that transaction, the main thread does NOT block: commit()
-    // returns immediately and the drawable simply waits in the queue for the
-    // transaction's commit, so the frame lands with the switch — no stall
-    // (fix-macos-fullscreen-exit-hang.md, cause 3). If a sync present ever
-    // runs while a transition is still in flight, the check below leaves it
-    // UNTIED, as it used to.
+    // same refresh" flicker fix. The windowDidResize path (normal resize) and
+    // the main loop's pump after a transition (fsFinishTransition no longer
+    // repaints itself) both run with g_fsPhase == 0, so their present is tied
+    // to the pump's / resize's implicit transaction. Even if the space switch
+    // is still holding that transaction, the main thread does NOT block:
+    // commit() returns immediately and the drawable simply waits in the queue
+    // for the transaction's commit, so the frame lands with the switch — no
+    // stall (fix-macos-fullscreen-exit-hang.md, cause 3). The pump-driven
+    // presents of the ENTER/EXIT animations run with g_fsPhase != 0 and are
+    // left UNTIED (the check below): the transaction would be held by the
+    // space switch for ~500 ms, and the animation needs every frame to land
+    // on its own refresh instead (window.mm's block comment (d)).
     m_metalLayer.presentsWithTransaction = (g_fsPhase.load() == 0);
     id<MTLCommandBuffer> cb = [m_mtlQueue commandBuffer];
     if (cb != nil) {

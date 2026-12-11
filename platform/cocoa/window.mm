@@ -107,17 +107,28 @@ static void updatePixelSize() {
 //     is in flight (TetrisWindow), so the enter animation lands exactly on the
 //     full screen frame instead of 32 pt short under the menu bar.
 //
-// (d) PRESENTATION. While g_fsPhase != 0 the game thread renders nothing (the
-//     freeze gate in renderer.mm). The layer's PERMANENT
-//     kCAGravityResizeAspect scales the last frame to the animating bounds,
-//     letterboxed with the background color (it matches the clear color).
+// (d) PRESENTATION. The content TRACKS the window in BOTH directions:
+//     uiPumpEvents polls the animating content size into s_pxW/s_pxH while
+//     g_fsPhase != 0, and the main loop's per-pump repaintSynchronous
+//     (main.cpp) renders the scene at the size the window has RIGHT NOW. The
+//     synchronous repaint path is NOT gated by g_fsPhase (the freeze gate in
+//     renderer.mm covers only the free-running frames), so the enter AND the
+//     exit render through the whole animation. Every rendered frame then has
+//     the aspect of the bounds it fills (ResizeAspect fits it 1:1, no bars),
+//     the picture's aspect changes GRADUALLY with the window (windowed <->
+//     full screen), and the last animation frame is already the final one —
+//     no rescale jump when the space switch lands (the old behavior: the
+//     frozen pre-transition frame, letterboxed, was swapped for the first
+//     post-transition render only AFTER the switch — a visible scale jump).
 //     Every present is UNTIED from the CATransaction for the whole transition
 //     (fsBeginTransition: presentsWithTransaction = NO,
 //     allowsNextDrawableTimeout = NO), because the WindowServer holds
-//     transactions for ~500 ms during the space switch. Synchronous resize
-//     repaints are suppressed (windowDidResize:) and s_pxW/s_pxH stay frozen
-//     until the transition ends; the main loop's next pump then repaints the
-//     final size.
+//     transactions for ~500 ms during the space switch; the latter also makes
+//     nextDrawable return nil instead of blocking if the pool starves during
+//     the switch (that frame is skipped, the layer keeps its last one).
+//     The windowDidResize: synchronous repaint stays suppressed in BOTH
+//     phases: the pump loop drives the repaints instead (the same handshake,
+//     the same cadence as a drag resize).
 //
 // (e) EXIT TARGET. The saved windowed FRAME (fsExitFrameTarget): translated
 //     onto the current screen if the display changed, clamped to its visible
@@ -192,6 +203,10 @@ static void fsAbortTransition(void) {
         [s_window setFrame:[s frame] display:YES];
     }
     [s_window makeKeyAndOrderFront:nil];
+    // The transition size tracker (block comment (d)) may have left s_pxW/
+    // s_pxH at an intermediate animation size: resync them with the restored
+    // frame — from the next pump on, the game renders at whatever these say.
+    updatePixelSize();
     g_fsPhase = 0;
     s_fsAnimStartT = -1.0;  // disarm the watchdogs
     s_fsBeginT = -1.0;
@@ -393,9 +408,9 @@ static void fsLog(const char* what) {
     (void)note;
     if (g_fsPhase != 0) {
         // A full-screen transition is in flight (block comment (d)): no
-        // new-size present here. The layer scales the last frame to the
-        // animating bounds; the main loop repaints the final size once the
-        // transition ends. s_pxW/s_pxH are deliberately NOT updated either.
+        // new-size present here. uiPumpEvents tracks the animating size
+        // into s_pxW/s_pxH and the main loop drives the repaints —
+        // deliberately not from this notification.
         fsLog("windowDidResize (suppressed: full-screen transition)");
         return;
     }
@@ -585,6 +600,15 @@ void uiPumpEvents(double timeoutSec) {
         s_fsBeginT = -1.0;
         fsAbortTransition();
     }
+    // Zoom-out AND zoom-in: make the content TRACK the animating window
+    // (block comment (d)). Poll the window's CURRENT content size into
+    // s_pxW/s_pxH every pump, so the main loop's repaintSynchronous renders
+    // the scene at the size the window has right now: every presented frame's
+    // aspect equals the animating bounds' aspect (ResizeAspect fits it 1:1,
+    // no letterbox), the picture's aspect changes gradually with the window
+    // (windowed <-> full screen), and the last animation frame is already the
+    // final one — no rescale jump when the space switch lands.
+    if (g_fsPhase != 0 && s_window != nil) updatePixelSize();
     // Test hook (see s_resizeTestW): one setContentSize per elapsed second —
     // each triggers windowWillResize:/windowDidResize: like a real resize.
     if (s_resizeTestCount > 0 && s_window != nil) {
