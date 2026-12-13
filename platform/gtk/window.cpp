@@ -364,8 +364,12 @@ static bool setupGL(void) {
 // as an EGLImage. DRM_FORMAT_ABGR8888: the fourcc names list the channels
 // MSB to LSB, so the little-endian memory layout is [R, G, B, A] —
 // byte-identical to the renderer's VK_FORMAT_R8G8B8A8_UNORM image. The
-// caller keeps ownership of the fd in both outcomes (the image pins the GEM
-// object by handle, not the fd) and must close it after this returns.
+// modifier/pitch describe the exporter's layout: 0 + row pitch for the
+// LINEAR images most vendors export, NVIDIA's block-linear modifier + a
+// synthetic pitch for NVIDIA (its GL importer refuses pitch-linear dma-bufs;
+// see the renderer's kNvidiaDmaBufModifier). The caller keeps ownership of
+// the fd in both outcomes (the image pins the GEM object by handle, not the
+// fd) and must close it after this returns.
 static EGLImage importDmaBuf(int32_t fd, uint64_t modifier, uint32_t pitch,
                              uint32_t w, uint32_t h) {
     const EGLAttrib attrs[] = {

@@ -56,6 +56,11 @@ private:
     // Skia only borrows them (the wrapped render target is kBorrowed).
     VkInstance       m_instance = VK_NULL_HANDLE;
     VkPhysicalDevice m_physDev  = VK_NULL_HANDLE;
+    // True when the Vulkan device is an NVIDIA GPU: its GL importer rejects
+    // pitch-linear dma-bufs, so the scene image uses OPTIMAL tiling and the
+    // frame import carries NVIDIA's block-linear modifier (see
+    // kNvidiaDmaBufModifier in renderer.cpp).
+    bool           m_nvidia     = false;
     VkDevice         m_device   = VK_NULL_HANDLE;
     VkQueue          m_queue    = VK_NULL_HANDLE;
     uint32_t         m_queueIndex = 0;

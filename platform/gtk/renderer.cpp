@@ -32,6 +32,23 @@ namespace tetris::platform::gtk {
 
 namespace {
 
+// NVIDIA's private block-linear dma-buf modifier. NVIDIA's GL importer
+// refuses pitch-linear dma-buf imports (confirmed by NVIDIA on their
+// developer forum), so on NVIDIA the scene image is created with OPTIMAL
+// tiling and exported/imported as a tiled buffer. This constant is the
+// layout NVIDIA's Vulkan driver exports for optimal device-local images
+// (verified on driver 580.x / RTX 2060: importing with any other accepted
+// modifier decodes the buffer garbled; EGL accepts most of them silently,
+// so the value cannot be discovered at runtime — Vulkan has no API to
+// query the modifier of exported memory). Other vendors: LINEAR + modifier
+// 0 (DRM_FORMAT_MOD_LINEAR), which their importers accept.
+constexpr uint64_t kNvidiaDmaBufModifier = 0x300000000606014ULL;
+
+// The scene image's tiling for the current physical device.
+inline VkImageTiling sceneTiling(bool nvidia) {
+    return nvidia ? VK_IMAGE_TILING_OPTIMAL : VK_IMAGE_TILING_LINEAR;
+}
+
 // One dedicated VkDeviceMemory per allocation — the simplest correct
 // allocator for a game this small (no sub-allocation, no pooling). All image
 // memory is allocated exportable as a dma-buf: the scene image is exported
@@ -262,9 +279,9 @@ bool Renderer::platformInit(const UiWindow* win) {
 
             // The extension's presence only guarantees the
             // vkGetMemoryFdKHR entry point; the dma-buf capability itself
-            // is queried separately.
-            bool canExportDmaBuf = false;
-#if defined(VK_VERSION_1_4)
+            // is queried through the external-buffer properties — core
+            // Vulkan 1.1 (the apiVersion check above already requires it),
+            // so this works with any header/driver version.
             VkPhysicalDeviceExternalBufferInfo ebi{};
             ebi.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
             ebi.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -276,21 +293,11 @@ bool Renderer::platformInit(const UiWindow* win) {
             vkGetPhysicalDeviceExternalBufferProperties(pd, &ebi, &ebProps);
             const VkExternalMemoryProperties& em =
                     ebProps.externalMemoryProperties;
-            canExportDmaBuf =
+            const bool canExportDmaBuf =
                     (em.externalMemoryFeatures &
                      VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT) &&
                     (em.compatibleHandleTypes &
                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT);
-#else
-            VkPhysicalDeviceExternalMemoryFdFeaturesKHR fdFeat{};
-            fdFeat.sType =
-                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_FD_FEATURES_KHR;
-            VkPhysicalDeviceFeatures2 feat2{};
-            feat2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-            feat2.pNext = &fdFeat;
-            vkGetPhysicalDeviceFeatures2(pd, &feat2);
-            canExportDmaBuf = fdFeat.externalMemoryFdExportDmaBuf == VK_TRUE;
-#endif
             if (!canExportDmaBuf) continue;
 
             uint32_t famCount = 0;
@@ -310,6 +317,13 @@ bool Renderer::platformInit(const UiWindow* win) {
             fprintf(stderr, "[tetris] no Vulkan device with a graphics queue and "
                             "VK_KHR_external_memory_fd (dma-buf export)\n");
             return false;
+        }
+        {
+            VkPhysicalDeviceProperties sp;
+            vkGetPhysicalDeviceProperties(m_physDev, &sp);
+            // The scene image's tiling and export modifier depend on the
+            // vendor (see kNvidiaDmaBufModifier).
+            m_nvidia = (sp.vendorID == 0x10DE);
         }
     }
 
@@ -403,9 +417,11 @@ bool Renderer::makeSceneImage(uint32_t w, uint32_t h) {
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
-    // LINEAR: the dma-buf is imported by the GL area as a plain buffer
-    // (modifier 0, plane 0 pitch = row pitch) — the tiling must match.
-    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    // LINEAR (most vendors) or OPTIMAL (NVIDIA): the dma-buf import in the
+    // GL area must describe the same layout (modifier 0 + row pitch, or
+    // NVIDIA's block-linear modifier + synthetic pitch) — see
+    // kNvidiaDmaBufModifier and the window's importDmaBuf.
+    ii.tiling = sceneTiling(m_nvidia);
     // What the wrap path validates (GrVkGpu::check_image_info /
     // check_rt_image_info): color attachment + the transfer bits.
     ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -413,12 +429,10 @@ bool Renderer::makeSceneImage(uint32_t w, uint32_t h) {
                VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-#if !defined(VK_VERSION_1_4)
-    // The scene image's memory is allocated exportable (the per-frame
-    // dma-buf handover); pre-1.4 images must opt in to being backed by
-    // external memory (1.4 removed the flag: any image may use it).
-    ii.flags = VK_IMAGE_CREATE_EXPORTABLE_BIT;
-#endif
+    // No creation flags: the image needs none to be backed by dma-buf
+    // exportable memory — the allocator marks the memory exportable
+    // (VkExportMemoryAllocateInfo, see DedicatedAllocator::alloc), and that
+    // is all vkGetMemoryFdKHR requires (any Vulkan version).
     if (vkCreateImage(m_device, &ii, nullptr, &m_sceneImage) != VK_SUCCESS) {
         fprintf(stderr, "[tetris] vkCreateImage (%ux%u) failed\n", w, h);
         return false;
@@ -446,11 +460,14 @@ bool Renderer::makeSceneImage(uint32_t w, uint32_t h) {
         return false;
     }
 
-    // The row pitch the GL area's dma-buf import expects (plane 0).
+    // The row pitch the GL area's dma-buf import expects (plane 0). For the
+    // optimal (NVIDIA) path the driver reports no row pitch and its EGL
+    // importer still wants a plausible non-zero plane-0 pitch attribute:
+    // width * 4 bytes (R8G8B8A8) is the natural value.
     VkImageSubresource sub{VK_IMAGE_ASPECT_COLOR_BIT, 0, 0};
     VkSubresourceLayout layout{};
     vkGetImageSubresourceLayout(m_device, m_sceneImage, &sub, &layout);
-    m_scenePitch = (uint32_t)layout.rowPitch;
+    m_scenePitch = m_nvidia ? w * 4 : (uint32_t)layout.rowPitch;
     return true;
 }
 
@@ -476,7 +493,7 @@ bool Renderer::platformResize(uint32_t w, uint32_t h) {
     GrVkImageInfo info;
     info.fImage = m_sceneImage;
     m_alloc->getAllocInfo(m_sceneMem, &info.fAlloc);
-    info.fImageTiling = VK_IMAGE_TILING_LINEAR;
+    info.fImageTiling = sceneTiling(m_nvidia);
     info.fImageLayout = VK_IMAGE_LAYOUT_GENERAL;
     info.fFormat = VK_FORMAT_R8G8B8A8_UNORM;
     info.fImageUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
@@ -519,12 +536,16 @@ void Renderer::platformPresentFrame() {
     int fd = -1;
     const VkResult expRes = m_getMemoryFd(m_device, &fi, &fd);
     if (expRes == VK_SUCCESS && fd >= 0) {
-        // Hand the frame to the UI layer: it imports the dma-buf (modifier 0
-        // = linear, pitch = plane 0 pitch) into the GL area's context, blits
-        // it 1:1, and owns/closes the fd from here on (after the import, or
-        // defensively if the frame is replaced before it is consumed). Do
-        // NOT close it here — that would be a double close.
-        uiWindowSetFrameImage(fd, /*modifier=*/0, m_scenePitch);
+        // Hand the frame to the UI layer: it imports the dma-buf into the GL
+        // area's context (modifier 0 = linear + row pitch on most vendors;
+        // NVIDIA's block-linear modifier + synthetic pitch — see
+        // kNvidiaDmaBufModifier), blits it 1:1, and owns/closes the fd from
+        // here on (after the import, or defensively if the frame is replaced
+        // before it is consumed). Do NOT close it here — that would be a
+        // double close.
+        uiWindowSetFrameImage(fd,
+                              m_nvidia ? kNvidiaDmaBufModifier : 0,
+                              m_scenePitch);
     } else {
         fprintf(stderr, "[tetris] vkGetMemoryFdKHR failed (0x%08X)\n",
                 (unsigned)expRes);
