@@ -6,7 +6,7 @@
 //   - GDK's X11 backend implements _NET_WM_SYNC_REQUEST internally and the
 //     Wayland backend paces on the frame clock: the GL area's "render"
 //     signal fires once per displayed frame. No XSync code here.
-//   - A GtkHeaderBar titlebar makes the window CSD by construction on both
+//   - An AdwHeaderBar titlebar makes the window CSD by construction on both
 //     WMs: the compositor draws no server-side decoration — the
 //     configuration that resizes cleanly.
 //   - GSK's GL-based renderers ("ngl", the default, and "gl") composite the
@@ -66,6 +66,7 @@
 #include <EGL/eglext.h>
 #include <libdrm/drm_fourcc.h>
 #include <gtk/gtk.h>
+#include <adwaita.h>
 #include <gdk/gdk.h>
 
 #include <cstdint>
@@ -503,7 +504,11 @@ static gboolean framePumpTick(gpointer user) {
 // the UI layer API
 // ---------------------------------------------------------------------------
 void uiInit(void) {
-    gtk_init();
+    // adw_init() instead of gtk_init() (it calls gtk_init() itself): it
+    // ensures the default AdwStyleManager, which tracks the system's
+    // light/dark color scheme and restyles the app (titlebar included) live
+    // as it changes — GTK4 alone does not follow the system theme.
+    adw_init();
 
     // Pick the GSK renderer from the display type, before GSK picks one:
     // the GL-based GSK renderers resize the GL area's texture on their own
@@ -528,11 +533,14 @@ const UiWindow* uiCreateWindow(uint32_t w, uint32_t h, const char* title) {
     gtk_window_set_title(GTK_WINDOW(s_win), title);
     gtk_window_set_default_size(GTK_WINDOW(s_win), (int)w, (int)h);
 
-    // A GtkHeaderBar as the titlebar makes this window CSD: the compositor
-    // draws no server-side decoration at all, and the usual window controls
-    // are drawn by GTK itself. Both X11 and Wayland.
-    s_header = gtk_header_bar_new();
-    gtk_header_bar_set_title_widget(GTK_HEADER_BAR(s_header), gtk_label_new(title));
+    // An AdwHeaderBar (libadwaita's titlebar widget — a plain GtkWidget
+    // subclass since libadwaita 1.7, NOT a GtkHeaderBar) as the titlebar makes
+    // this window CSD: the compositor draws no server-side decoration at all,
+    // and the usual window controls are drawn by GTK itself. Both X11/Wayland.
+    // No custom title widget: AdwHeaderBar's built-in title label carries the
+    // .title CSS class (bold, single-line, ellipsized — base.css) and tracks
+    // the window title set above, exactly like every other libadwaita app.
+    s_header = adw_header_bar_new();
     gtk_window_set_titlebar(GTK_WINDOW(s_win), s_header);
 
     s_area = gtk_gl_area_new();

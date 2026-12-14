@@ -169,6 +169,7 @@ elseif(WIN32)
 else()
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
     pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
     pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
     pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
@@ -186,7 +187,7 @@ else()
     set(FRONTEND_EXTRA_INCLUDES ${VULKAN_INCLUDE_DIR})
     # libdrm: drm_fourcc.h (DRM_FORMAT_ABGR8888 — the fourcc of the dma-buf
     # the renderer exports each frame).
-    set(UI_LINK PkgConfig::GTK4 PkgConfig::EPOXY PkgConfig::EGL PkgConfig::LIBDRM)
+    set(UI_LINK PkgConfig::GTK4 PkgConfig::ADWAITA PkgConfig::EPOXY PkgConfig::EGL PkgConfig::LIBDRM)
     # vulkan: the headless Skia Vulkan backend (the scene image + the
     # per-frame dma-buf export); z: Skia is built with skia_use_system_zlib;
     # pthread: Skia's thread primitives.
