@@ -27,6 +27,12 @@
 
 #include "frontend/renderer.h"
 
+// Declare the EGL/ANGLE extension entry points (eglCreateDeviceANGLE,
+// eglReleaseDeviceANGLE, ...) as real prototypes: eglext_angle.h emits them
+// only under this macro (otherwise just the function-pointer typedefs).
+#ifndef EGL_EGLEXT_PROTOTYPES
+#define EGL_EGLEXT_PROTOTYPES
+#endif
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <EGL/eglext_angle.h>
@@ -45,10 +51,20 @@ private:
     void platformRequestScreenShot(const char* path) override;
 
     // (Re)create the EGL pbuffer over the UI layer's (re)created scene
-    // texture and the Skia surface that wraps it. The EGL context must not
-    // be current on the old pbuffer while it is destroyed; it is re-bound
-    // to the new one on return. False on failure (the caller retries the
+    // texture and bind the EGL context to it. The context must not be
+    // current on the old pbuffer while it is destroyed; it is re-bound to
+    // the new one on return. False on failure (the caller retries the
     // resize on the next frame — the UI layer keeps its old texture then).
+    bool makeScenePbuffer(ID3D11RenderTargetView* rtv);
+
+    // Wrap the bound pbuffer (the default framebuffer, FBO 0) as the Skia
+    // surface. Split from makeSceneSurface because it needs m_gr (the
+    // GrDirectContext), which platformInit creates only after the first
+    // pbuffer is bound.
+    bool wrapSceneSurface(uint32_t w, uint32_t h);
+
+    // makeScenePbuffer + wrapSceneSurface — the resize path, where m_gr
+    // already exists.
     bool makeSceneSurface(uint32_t w, uint32_t h, ID3D11RenderTargetView* rtv);
 
     // The UI layer's ID3D11Device* (the ANGLE EGL device is created on top

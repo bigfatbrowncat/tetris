@@ -15,7 +15,12 @@
 #include <gpu/ganesh/SkSurfaceGanesh.h>
 #include <gpu/ganesh/gl/GrGLBackendSurface.h>
 #include <gpu/ganesh/gl/GrGLDirectContext.h>
-#include <gpu/ganesh/gl/GrGLMakeEGLInterface.h>
+#include <gpu/ganesh/gl/GrGLInterface.h>
+#include <gpu/ganesh/gl/egl/GrGLMakeEGLInterface.h>
+// GR_GL_RGBA8 for the GrGLFramebufferInfo format below: a Skia-internal
+// header, but pure #defines, and the skia root is on the include path (the
+// same include Skia's own tools use for this constant).
+#include "src/gpu/ganesh/gl/GrGLDefines.h"
 
 #include <SkColorSpace.h>
 #include <SkImageInfo.h>
@@ -43,13 +48,13 @@ bool Renderer::platformInit(const UiWindow* win) {
     // device AddRefs m_d3dDevice (released by eglReleaseDeviceANGLE at
     // shutdown); textures created on m_d3dDevice are visible to ANGLE
     // without any sharing.
-    m_eglDevice = eglCreateDeviceANGLE(EGL_PLATFORM_ANGLE_TYPE_D3D11_ANGLE,
+    m_eglDevice = eglCreateDeviceANGLE(EGL_D3D11_DEVICE_ANGLE,
                                        reinterpret_cast<void*>(m_d3dDevice), nullptr);
     if (m_eglDevice == EGL_NO_DEVICE_EXT) {
         fprintf(stderr, "[tetris] eglCreateDeviceANGLE (D3D11) failed\n");
         return false;
     }
-    m_display = eglGetPlatformDisplay(EGL_PLATFORM_ANGLE_ANGLE,
+    m_display = eglGetPlatformDisplay(EGL_PLATFORM_DEVICE_EXT,
                                       reinterpret_cast<void*>(m_eglDevice), nullptr);
     if (m_display == EGL_NO_DISPLAY) {
         fprintf(stderr, "[tetris] eglGetPlatformDisplay (ANGLE) failed\n");
@@ -59,8 +64,8 @@ bool Renderer::platformInit(const UiWindow* win) {
     EGLint major = 0, minor = 0;
     if (!eglInitialize(m_display, &major, &minor) ||
         eglBindAPI(EGL_OPENGL_ES_API) == EGL_FALSE) {
-        fprintf(stderr, "[tetris] EGL initialize/bind failed (display 0x%02X)\n",
-                (unsigned)m_display);
+        fprintf(stderr, "[tetris] EGL initialize/bind failed (display %p)\n",
+                (void*)m_display);
         this->platformShutdown();
         return false;
     }
@@ -94,14 +99,17 @@ bool Renderer::platformInit(const UiWindow* win) {
         w = 640;
         h = 640;
     }
-    if (!this->makeSceneSurface(w, h,
-                                reinterpret_cast<ID3D11RenderTargetView*>(win->backBuffer))) {
+    // Bind the pbuffer over the scene texture first: the GrDirectContext
+    // queries GL as it is created, so the context must already be current
+    // on the pbuffer when m_gr is made.
+    if (!this->makeScenePbuffer(
+            reinterpret_cast<ID3D11RenderTargetView*>(win->backBuffer))) {
         fprintf(stderr, "[tetris] scene pbuffer creation failed (%ux%u)\n", w, h);
         this->platformShutdown();
         return false;
     }
 
-    // The context is current on the pbuffer (makeSceneSurface); the
+    // The context is current on the pbuffer (makeScenePbuffer); the
     // GrDirectContext queries GL as it is created, so it must stay current
     // from here on.
     // The GL interface assembles its function pointers through the global
@@ -120,6 +128,13 @@ bool Renderer::platformInit(const UiWindow* win) {
         this->platformShutdown();
         return false;
     }
+
+    // m_gr now exists — wrap the pbuffer (the default framebuffer, FBO 0)
+    // as the Skia surface.
+    if (!this->wrapSceneSurface(w, h)) {
+        this->platformShutdown();
+        return false;
+    }
     return true;
 }
 
@@ -128,7 +143,7 @@ void Renderer::platformShutdown() {
     // context current — platformPreContextDestroy). What remains: the EGL
     // stack and our reference to the scene texture.
     if (m_display != EGL_NO_DISPLAY) {
-        eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+        eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
         if (m_eglSurface != EGL_NO_SURFACE) {
             eglDestroySurface(m_display, m_eglSurface);
             m_eglSurface = EGL_NO_SURFACE;
@@ -158,7 +173,7 @@ void Renderer::platformPreContextDestroy() {
     // run.
     if (m_display != EGL_NO_DISPLAY && m_context != EGL_NO_CONTEXT &&
         m_eglSurface != EGL_NO_SURFACE) {
-        eglMakeCurrent(m_display, m_eglSurface, m_context);
+        eglMakeCurrent(m_display, m_eglSurface, m_eglSurface, m_context);
     }
 }
 
@@ -176,7 +191,7 @@ void Renderer::platformPrepareView() {
     // current from the previous frame or the resize).
     if (m_display != EGL_NO_DISPLAY && m_context != EGL_NO_CONTEXT &&
         m_eglSurface != EGL_NO_SURFACE) {
-        eglMakeCurrent(m_display, m_eglSurface, m_context);
+        eglMakeCurrent(m_display, m_eglSurface, m_eglSurface, m_context);
     }
 }
 
@@ -195,12 +210,12 @@ void Renderer::platformRequestScreenShot(const char* path) {
     }
 }
 
-bool Renderer::makeSceneSurface(uint32_t w, uint32_t h, ID3D11RenderTargetView* rtv) {
+bool Renderer::makeScenePbuffer(ID3D11RenderTargetView* rtv) {
     // The EGL context must not be current on the old pbuffer while it is
     // destroyed; it is re-bound to the new pbuffer on return.
     m_surface.reset();
     if (m_display != EGL_NO_DISPLAY && m_context != EGL_NO_CONTEXT) {
-        eglMakeCurrent(m_display, EGL_NO_SURFACE, m_context);
+        eglMakeCurrent(m_display, EGL_NO_SURFACE, EGL_NO_SURFACE, m_context);
     }
     if (m_eglSurface != EGL_NO_SURFACE) {
         eglDestroySurface(m_display, m_eglSurface);
@@ -228,23 +243,43 @@ bool Renderer::makeSceneSurface(uint32_t w, uint32_t h, ID3D11RenderTargetView* 
         m_sceneTex = nullptr;
         return false;
     }
-    if (!eglMakeCurrent(m_display, m_eglSurface, m_context)) {
+    if (!eglMakeCurrent(m_display, m_eglSurface, m_eglSurface, m_context)) {
         fprintf(stderr, "[tetris] eglMakeCurrent (scene pbuffer) failed\n");
         return false;
     }
+    return true;
+}
 
-    // The pbuffer is the default framebuffer (FBO 0).
-    const GrGLFramebufferInfo fbInfo{0, 0, skgpu::Protected::kNo};
+bool Renderer::wrapSceneSurface(uint32_t w, uint32_t h) {
+    // The pbuffer is the default framebuffer (FBO 0). Needs m_gr — which
+    // platformInit creates after the first pbuffer is bound, and which
+    // already exists on the resize path (makeSceneSurface).
+    //
+    // The members are {fFBOID, fFormat, fProtected}: fFormat is the sized
+    // internal format of the framebuffer, not a sample count. It must name
+    // a real, renderable format — WrapBackendRenderTarget rejects the wrap
+    // otherwise (rt.isValid() and the renderability check). GR_GL_RGBA8
+    // matches the pbuffer config's RGBA8888, and the surface colorType must
+    // agree with it (validated against the backend format): kRGBA_8888 is
+    // also the scene texture's R8G8B8A8 byte order.
+    GrGLFramebufferInfo fbInfo;
+    fbInfo.fFBOID     = 0;
+    fbInfo.fFormat    = GR_GL_RGBA8;
+    fbInfo.fProtected = skgpu::Protected::kNo;
     const GrBackendRenderTarget rt = GrBackendRenderTargets::MakeGL(
             (int)w, (int)h, /*sampleCnt=*/0, /*stencilBits=*/0, fbInfo);
     m_surface = SkSurfaces::WrapBackendRenderTarget(
             m_gr.get(), rt, kTopLeft_GrSurfaceOrigin,
-            kN32_SkColorType, SkColorSpace::MakeSRGB(), nullptr);
+            kRGBA_8888_SkColorType, SkColorSpace::MakeSRGB(), nullptr);
     if (!m_surface) {
         fprintf(stderr, "[tetris] wrapping the scene pbuffer as a SkSurface failed\n");
         return false;
     }
     return true;
+}
+
+bool Renderer::makeSceneSurface(uint32_t w, uint32_t h, ID3D11RenderTargetView* rtv) {
+    return this->makeScenePbuffer(rtv) && this->wrapSceneSurface(w, h);
 }
 
 }  // namespace tetris::platform::win32

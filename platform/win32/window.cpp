@@ -90,6 +90,7 @@
 
 #include <d3d11.h>
 #include <dxgi1_2.h>
+#include <dxgi1_4.h>
 #include <dcomp.h>
 #include <d3dcompiler.h>
 
@@ -684,9 +685,19 @@ bool blitToSwapChain(PresentMode mode) {
 
     // POC: "After this point and before swapChain->Present(), we should
     // render as fast as possible."
+    // Flip-model swap chain: render into the current back buffer. With
+    // BufferCount=2 the surface at index 0 is the scanned-out front on
+    // alternating frames, so a fixed GetBuffer(0) would write a surface that
+    // is never presented; GetCurrentBackBufferIndex gives the right one.
+    UINT bbIdx = 0;
+    IDXGISwapChain3* sc3 = nullptr;
+    if (SUCCEEDED(g.swapChain->QueryInterface(IID_PPV_ARGS(&sc3)))) {
+        bbIdx = sc3->GetCurrentBackBufferIndex();
+        sc3->Release();
+    }
     ID3D11Resource* bb = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
-    HRESULT hr = g.swapChain->GetBuffer(0, IID_PPV_ARGS(&bb));
+    HRESULT hr = g.swapChain->GetBuffer(bbIdx, IID_PPV_ARGS(&bb));
     if (FAILED(hr) || bb == nullptr) {
         return checkPresentHr("GetBuffer", hr);
     }
@@ -698,6 +709,12 @@ bool blitToSwapChain(PresentMode mode) {
 
     g.dctx->ClearRenderTargetView(rtv, kClearColor);
     g.dctx->OMSetRenderTargets(1, &rtv, nullptr);  // POC: no depth for the blit
+    // Re-bind the scene SRV immediately before the draw. The scene texture is
+    // written by ANGLE's own D3D11 context (a different immediate context on
+    // the same device); empirically the binding made earlier in this function
+    // samples that cross-context content as zero, while a fresh
+    // PSSetShaderResources right before the draw samples it correctly.
+    g.dctx->PSSetShaderResources(0, 1, &g.sceneSrv);
     g.dctx->Draw(6, 0);
 
     if (mode == PresentMode::Normal) {
@@ -1101,9 +1118,13 @@ void* uiWindowResize(uint32_t w, uint32_t h) {
         // chain's buffers are released first (MSDN). Satisfied: the per-frame
         // back-buffer RTV is released after each present, and the drain
         // present above has completed (blocking), so no flip is in flight.
-        //  ClearState() — drop the last blit's (and bgfx's) pipeline
-        //  bindings from the immediate context, then resize.
-        g.dctx->ClearState();
+        // Do NOT ClearState() the immediate context here: the ANGLE device
+        // context renders through this same context, and ANGLE caches its
+        // D3D pipeline state — a ClearState() behind its back makes ANGLE
+        // skip the re-binds its cache believes are still in place, so every
+        // draw after a resize rasterizes into nothing (only the clears,
+        // which re-bind, keep landing). Nothing needs clearing here anyway:
+        // the blit re-binds all of its own state each frame.
         // (POC: DXGI_FORMAT_UNKNOWN keeps the existing format,
         // DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE as in reposition.)
         HRESULT hr = g.swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN,

@@ -38,6 +38,9 @@
 #include <mach-o/dyld.h>
 #include <cstdlib>
 #elif defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX  // keep windows.h from defining min/max macros (std::min below)
+#endif
 #include <windows.h>
 #endif
 
@@ -521,29 +524,30 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
 // texture * vertex color, src-over over the opaque clear).
 void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex, SkFilterMode filter) {
     if (tex == nullptr || q.x1 <= q.x0 || q.y1 <= q.y0) return;
-    // Skia's image-shader localMatrix maps the texture's PIXEL space onto the
-    // geometry's local space, and the shader samples at localMatrix^-1 * coord
-    // (SkImageShader::MakeForDrawRect, used by drawImageRect, passes
-    // RectToRect(srcPx, dst) as exactly this matrix). Map the requested texel
-    // rect onto the quad: its top-left (u0,v0) — v=0 is the texture's top —
-    // lands on the quad's top edge (y1), its bottom-right on (x1,y0); this is
-    // the same per-vertex mapping the original engine baked into vertex UVs.
+    // The quad's texel rect (u,v in [0,1], v=0 is the texture's top) becomes
+    // drawImageRect's source rect in pixel space; dst is the quad's rect in
+    // world space under the y-up world CTM — the same per-vertex mapping the
+    // original engine baked into vertex UVs.
+    // drawImageRect places the top of src at dst.y0 in canvas space (y-down),
+    // but the world CTM is y-up — mirror about the quad's center (which maps
+    // the axis-aligned dst rect onto itself) so the image lands upright.
+    // (A manual image shader + drawRect with the equivalent localMatrix
+    // rendered wedged/truncated triangles through the GL backend;
+    // drawImageRect is the canonical path and renders correctly.)
     const float tw = (float)tex->width();
     const float th = (float)tex->height();
-    const float sx = (q.x1 - q.x0) / ((q.u1 - q.u0) * tw);
-    const float sy = (q.y0 - q.y1) / ((q.v1 - q.v0) * th);
-    const float tx = q.x0 - sx * q.u0 * tw;
-    const float ty = q.y1 - sy * q.v0 * th;
-    SkMatrix uv;
-    uv.setScaleTranslate(sx, sy, tx, ty);
-
+    const SkRect src = SkRect::MakeLTRB(q.u0 * tw, q.v0 * th, q.u1 * tw, q.v1 * th);
+    const SkRect dst = SkRect::MakeLTRB(q.x0, q.y0, q.x1, q.y1);
     SkPaint paint;
-    paint.setShader(tex->makeShader(SkTileMode::kClamp, SkTileMode::kClamp,
-                                    SkSamplingOptions(filter), &uv));
     paint.setColor(SkColorSetARGB(0xFF,
                                   (int)(q.r * 255.0f), (int)(q.g * 255.0f),
                                   (int)(q.b * 255.0f)));
-    canvas->drawRect(SkRect::MakeLTRB(q.x0, q.y0, q.x1, q.y1), paint);
+    const float cy = (q.y0 + q.y1) * 0.5f;
+    canvas->save();
+    canvas->concat(SkMatrix::MakeAll(1, 0, 0, 0, -1, 2 * cy, 0, 0, 1));
+    canvas->drawImageRect(tex, src, dst, SkSamplingOptions(filter), &paint,
+                          SkCanvas::kStrict_SrcRectConstraint);
+    canvas->restore();
 }
 
 UVRect Renderer::brickUV(int t) const {

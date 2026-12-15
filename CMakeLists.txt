@@ -34,10 +34,10 @@
 #             Vulkan, headless, bundled freetype/harfbuzz/icu/webp)
 #    Windows: own skia-world build with
 #             skia_use_gl=true skia_use_egl=true skia_use_angle=true
-#             (the rest as in build-linux.release.sh, minus the Vulkan bits) —
-#             skia_use_angle builds ANGLE into the same out dir
-#             (libEGL/libGLESv2 as DLL + import lib); the EGL pbuffer over
-#             the D3D11 scene texture is the render target
+#             (the rest as in build-linux.release.sh, minus the Vulkan bits,
+#             plus bundled zlib) — skia-world/build.py links ANGLE
+#             statically into the same out dir (no DLLs); the EGL pbuffer
+#             over the D3D11 scene texture is the render target
 #    macOS:   own skia-world build with skia_use_metal=true (the rest as in
 #             build-linux.release.sh, minus the Vulkan bits)
 #
@@ -110,9 +110,11 @@ if(NOT IS_DIRECTORY ${SKIA_OUT_DIR})
         "pass -DSKIA_OUT_DIR=<skia-world out dir>.")
 endif()
 
-# All the prebuilt Skia static libraries in the out dir (plus, on Windows
-# with skia_use_angle=true, the ANGLE import libraries libEGL.lib /
-# libGLESv2.lib — the GL backend links them).
+# All the prebuilt Skia static libraries in the out dir (on Windows this also
+# picks up ANGLE's static libs — libEGL_static.lib, libGLESv2_static.lib,
+# translator.lib, ... — built by the patched skia-world build; libskia.lib
+# already bundles all of ANGLE, so the extras are harmless duplicates under
+# lazy archive extraction).
 if(WIN32)
     file(GLOB SKIA_LIBS "${SKIA_OUT_DIR}/*.lib")
 else()
@@ -155,13 +157,16 @@ if(APPLE)
 elseif(WIN32)
     set(UI_SOURCES platform/win32/window.cpp)
     set(FRONTEND_PLATFORM_SOURCES platform/win32/renderer.cpp)
-    # d3d11/dxgi: the UI layer's device + composition swap chain;
-    # dcomp: the DirectComposition binding; d3dcompiler: the blit shader
-    # (D3DCompile2, compiles the full-screen image HLSL at runtime);
-    # user32: the window + message pump. (The ANGLE import libraries come
-    # from SKIA_OUT_DIR via SKIA_LINK_LIBS; the DLLs are copied next to the
-    # executable below.)
-    set(UI_LINK d3d11 dxgi dcomp d3dcompiler user32)
+    # d3d11/dxgi: the UI layer's device + composition swap chain, and
+    # ANGLE's DirectX11 backend; dcomp: the DirectComposition binding;
+    # d3dcompiler: the blit shader (D3DCompile2, compiles the full-screen
+    # image HLSL at runtime); dxguid: ANGLE's d3d11 backend (COM IIDs);
+    # gdi32: Skia's Windows font manager; user32: the window + message pump;
+    # synchronization: ANGLE's SimpleMutex uses the Windows 8+ WaitOnAddress
+    # API, which skia.lib references.
+    # (ANGLE is linked statically — its libs come from SKIA_OUT_DIR via
+    # SKIA_LINK_LIBS; no DLLs are copied.)
+    set(UI_LINK d3d11 dxgi dcomp d3dcompiler dxguid gdi32 user32 synchronization)
     # Skia (Chromium-style GN build) and ANGLE are built with the dynamic
     # CRT (/MD); the app must match or the link fails with LNK2038
     # (RuntimeLibrary mismatch).
@@ -221,9 +226,13 @@ target_include_directories(tetrisfront PUBLIC
     ${FRONTEND_EXTRA_INCLUDES})  # platform extras (Linux: the vulkan.h dir)
 if(WIN32)
     # ANGLE's headers (EGL/egl.h, EGL/eglext_angle.h, KHR/khrplatform.h) —
-    # the same include dir the skia-world build used for ANGLE.
+    # the same include dir the skia-world build used for ANGLE. EGLAPI=
+    # empty: the khronos headers would otherwise declare the EGL entry
+    # points __declspec(dllimport) (khrplatform.h, _WIN32), which breaks
+    # the static link — the same define ANGLE's own static config uses.
     target_include_directories(tetrisfront PUBLIC
         ${SKIA_ROOT}/third_party/externals/angle2/include)
+    target_compile_definitions(tetrisfront PRIVATE "EGLAPI=")
 endif()
 target_link_libraries(tetrisfront PUBLIC
     tetrisback
@@ -248,17 +257,9 @@ add_custom_command(TARGET tetris POST_BUILD
     COMMENT "[res] copying res/ next to the executable"
     VERBATIM)
 
-# Windows: ANGLE ships as DLLs (libEGL.dll / libGLESv2.dll in SKIA_OUT_DIR);
-# copy them next to the executable so the game finds them at runtime.
-if(WIN32)
-    add_custom_command(TARGET tetris POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SKIA_OUT_DIR}/libEGL.dll" "$<TARGET_FILE_DIR:tetris>"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${SKIA_OUT_DIR}/libGLESv2.dll" "$<TARGET_FILE_DIR:tetris>"
-        COMMENT "[angle] copying libEGL/libGLESv2 next to the executable"
-        VERBATIM)
-endif()
+# Windows: ANGLE is linked statically into the Skia libs in SKIA_OUT_DIR
+# (the patched skia-world build bundles it into libskia.lib) — no DLLs to
+# copy next to the executable.
 
 # ----------------------------------------------------------------------------
 #  test_das — standalone verification of the backend's key repeater (DAS).
