@@ -48,6 +48,7 @@
 #include <string>
 #include <vector>
 
+#include <SkCanvas.h>
 #include <SkSurface.h>
 #include <gpu/ganesh/GrDirectContext.h>
 
@@ -60,8 +61,10 @@ namespace tetris::frontend {
 // A linear color (the scene palette and the text colors).
 struct RGB { float r, g, b; };
 // One scene quad: a rect in world coordinates (y up) textured with a rect
-// of the atlas (v down, v0 = top), modulated by an r,g,b color.
-struct Quad { float x0, y0, x1, y1, u0, v0, u1, v1, r, g, b; };
+// of the atlas (v down, v0 = top), modulated by an r,g,b color. t is the
+// brick piece id (0-6) for brick gems — each piece is its own texture — and
+// -1 for field/text quads.
+struct Quad { float x0, y0, x1, y1, u0, v0, u1, v1, r, g, b; int t = -1; };
 
 // A rectangle in field.png pixel coordinates (top-left origin, y down).
 struct ImageRect { int x0, y0, x1, y1; };
@@ -200,15 +203,17 @@ private:
     // --- scene construction (all from the Snapshot; defined in renderer.cpp)
     // Append a textured quad to v: (x0,y0)-(x1,y1) in world (y up), uv the
     // atlas rect (v down), r,g,b the modulation color, grow the per-side
-    // inflation in world units (see kSolidGrowPx).
+    // inflation in world units (see kSolidGrowPx), t the brick piece id
+    // (brick gems only; -1 otherwise).
     void addQuad(std::vector<Quad>& v, float x0, float y0, float x1, float y1,
-                 const UVRect& uv, float r, float g, float b, float grow = 0.0f);
+                 const UVRect& uv, float r, float g, float b, float grow = 0.0f,
+                 int t = -1);
     void drawText(std::vector<Quad>& v, float x, float y, const std::string& s,
                   const RGB& c, float cell = 1.0f);
-    // Append one tetromino cell as a brick gem: the brick-atlas texture for
-    // color index t (or a solid-color quad from the font atlas when the brick
-    // images are missing), tinted by c. x0,y0 = cell bottom-left, x1,y1 =
-    // top-right (world, y up).
+    // Append one tetromino cell as a brick gem: the piece-t texture (or a
+    // solid-color quad from the font atlas when the brick images are
+    // missing), tinted by c. x0,y0 = cell bottom-left, x1,y1 = top-right
+    // (world, y up).
     void drawBrickCell(float x0, float y0, float x1, float y1, int t,
                        const RGB& c, float grow = 0.0f);
     // Append the NEXT preview: the 4x4 box with bottom-left (bx,by) and cell
@@ -223,11 +228,16 @@ private:
     // m_brickQuads; HUD text and overlays into m_quads.
     void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow);
     // Draw one scene quad into the canvas (the world CTM is already
-    // concatenated): the per-quad UV matrix maps the quad's (grown) rect to
-    // the atlas rect, the paint color modulates the premultiplied texture —
-    // the same composition as the old bgfx shader (premultiplied texture *
-    // vertex color, src-over over the opaque clear).
-    void drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex, SkFilterMode filter);
+    // concatenated): the per-quad UV rect maps the quad's (grown) rect to the
+    // texture rect, the paint color modulates the premultiplied texture — the
+    // same composition as the old bgfx shader (premultiplied texture * vertex
+    // color, src-over over the opaque clear). constraint defaults to strict
+    // (never sample outside src — required for glyph atlases — but it drops
+    // mipmaps); pass kFast for full-rect draws of a mipmapped image.
+    void drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
+                  SkSamplingOptions sampling,
+                  SkCanvas::SrcRectConstraint constraint =
+                      SkCanvas::kStrict_SrcRectConstraint);
     // The per-frame layout (board + HUD slots) in world space. The board is
     // the "glass" of field.png mapped through the artwork's contain-fit
     // screen rect into world; without the artwork, the old fixed layout.
@@ -235,11 +245,10 @@ private:
     // Load res/field.png (next to the executable) into a texture.
     // A failure is non-fatal: the game renders without the background.
     void loadFieldImage();
-    // Load the seven res/brick-<color>.png textures into one 4x2 atlas.
-    // A failure is non-fatal: pieces render as solid-color quads instead.
+    // Load the seven res/brick-<color>.png textures, one mipmapped GPU
+    // texture each (index = piece id). A failure is non-fatal: pieces render
+    // as solid-color quads instead.
     void loadBricks();
-    // The UV cell of piece color t in the brick atlas (4x2 grid, row-major).
-    UVRect brickUV(int t) const;
     // Append the field background quad (contain-fit to the window, centered)
     // in world space. The window center maps to world (13,13) with
     // min(pw,ph)/26 px per world unit (the world CTM in render()), so the
@@ -250,8 +259,8 @@ private:
     // --- state ---------------------------------------------------------------
     bool ok = false;
 
-    // Frame scene assembly: text/HUD (font atlas) and brick gems (brick
-    // atlas); the two passes use different textures.
+    // Frame scene assembly: text/HUD (font atlas) and brick gems (per-piece
+    // textures); the two passes use different textures.
     std::vector<Quad> m_quads;
     std::vector<Quad> m_brickQuads;
     // Font atlas (built at init, 128x72, the 5x7 glyphs + the white strip).
@@ -260,11 +269,10 @@ private:
     // image could not be loaded.
     sk_sp<SkImage> m_fieldTex;
     uint32_t fieldW = 0, fieldH = 0;
-    // Brick atlas (the seven res/brick-<color>.png gems in a 4x2 grid); null
-    // when the images could not be loaded (the pieces then render as
-    // solid-color quads from the font atlas).
-    sk_sp<SkImage> m_brickTex;
-    uint32_t brickW = 0, brickH = 0;  // one brick's size in pixels
+    // The seven res/brick-<color>.png gems, one mipmapped GPU texture each
+    // (index = piece id). Empty when the images could not be loaded (the
+    // pieces then render as solid-color quads from the font atlas).
+    std::vector<sk_sp<SkImage>> m_brickTexs;
     bool m_bricksOk = false;
 };
 

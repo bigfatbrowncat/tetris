@@ -24,6 +24,7 @@
 #include <SkShader.h>
 #include <codec/SkCodec.h>
 #include <core/SkData.h>
+#include <gpu/ganesh/SkImageGanesh.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -300,18 +301,31 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     canvas->save();
     canvas->concat(world);
 
+    // Trilinear (bilinear + mipmaps) for the two photo layers. Both draw
+    // their texture's full rect per quad, so kFast_SrcRectConstraint is
+    // edge-safe (the texture's clamp-to-edge wrap handles the sub-texel taps
+    // at the border) — and required, because the strict constraint drops the
+    // mipmaps: SkCanvas.h, "kStrict_SrcRectConstraint disables the use of
+    // mipmaps and anisotropic filtering".
+    const SkSamplingOptions kTrilinear(SkFilterMode::kLinear, SkMipmapMode::kLinear);
+
     bool submitted = false;
     // 1) Field background first (it is below everything).
     if (m_fieldTex) {
         std::vector<Quad> fv;
         drawField(fv, pw, ph);
-        for (const Quad& q : fv) drawQuad(canvas, q, m_fieldTex.get(), SkFilterMode::kLinear);
+        for (const Quad& q : fv)
+            drawQuad(canvas, q, m_fieldTex.get(), kTrilinear,
+                     SkCanvas::kFast_SrcRectConstraint);
         submitted = true;
     }
-    // 2) Brick gems: locked cells, ghost, current piece, NEXT preview.
+    // 2) Brick gems: locked cells, ghost, current piece, NEXT preview. Each
+    //    gem is its own mipmapped texture (q.t), so one gem's mip chain can
+    //    never bleed into a neighbour the way an atlas's would.
     if (m_bricksOk && !m_brickQuads.empty()) {
         for (const Quad& q : m_brickQuads) {
-            drawQuad(canvas, q, m_brickTex.get(), SkFilterMode::kLinear);
+            drawQuad(canvas, q, m_brickTexs[q.t].get(), kTrilinear,
+                     SkCanvas::kFast_SrcRectConstraint);
         }
         submitted = true;
     }
@@ -391,12 +405,12 @@ void Renderer::platformRequestScreenShot(const char* path) {
 // overlap by 2*grow in screen space — see kSolidGrowPx. Only pass it for
 // solid quads (the uniform white strip makes the stretch invisible).
 void Renderer::addQuad(std::vector<Quad>& v, float x0, float y0, float x1, float y1,
-                       const UVRect& uv, float r, float g, float b, float grow) {
+                       const UVRect& uv, float r, float g, float b, float grow, int t) {
     x0 -= grow;
     y0 -= grow;
     x1 += grow;
     y1 += grow;
-    v.push_back({x0, y0, x1, y1, uv.u0, uv.v0, uv.u1, uv.v1, r, g, b});
+    v.push_back({x0, y0, x1, y1, uv.u0, uv.v0, uv.u1, uv.v1, r, g, b, t});
 }
 
 void Renderer::drawText(std::vector<Quad>& v, float x, float y, const std::string& s,
@@ -413,7 +427,10 @@ void Renderer::drawText(std::vector<Quad>& v, float x, float y, const std::strin
 void Renderer::drawBrickCell(float x0, float y0, float x1, float y1, int t,
                              const RGB& c, float grow) {
     if (m_bricksOk) {
-        addQuad(m_brickQuads, x0, y0, x1, y1, brickUV(t), c.r, c.g, c.b, grow);
+        // Full-rect UVs: each piece is its own (mipmapped) texture, so the
+        // quad samples the whole gem image; t selects which one.
+        addQuad(m_brickQuads, x0, y0, x1, y1, UVRect{0.0f, 0.0f, 1.0f, 1.0f},
+                c.r, c.g, c.b, grow, t);
     } else {
         // No brick images: solid-color quad from the font atlas's white strip.
         addQuad(m_quads, x0, y0, x1, y1, solidUV(), c.r, c.g, c.b, grow);
@@ -517,12 +534,20 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
 }
 
 // Draw one scene quad into the canvas (the world CTM is already
-// concatenated). The per-quad UV matrix maps the quad's (grown) world rect to
-// the atlas rect (u/v both grow to the right/down of the texture), and the
+// concatenated). The per-quad UV rect maps the quad's (grown) world rect to
+// the texture rect (u/v both grow to the right/down of the texture), and the
 // paint color (opaque, rgb = the modulation) multiplies the premultiplied
 // texture — the same composition as the old bgfx shader (premultiplied
 // texture * vertex color, src-over over the opaque clear).
-void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex, SkFilterMode filter) {
+//
+// constraint: kStrict (the default) never samples outside src — what the font
+// atlas needs so glyphs never bleed — but Skia drops the mipmaps under a
+// strict constraint, so the mipmapped layers (field, bricks) draw their
+// texture's full rect with kFast instead, where the border taps clamp to the
+// image edge (correct, since the texture IS the image).
+void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
+                        SkSamplingOptions sampling,
+                        SkCanvas::SrcRectConstraint constraint) {
     if (tex == nullptr || q.x1 <= q.x0 || q.y1 <= q.y0) return;
     // The quad's texel rect (u,v in [0,1], v=0 is the texture's top) becomes
     // drawImageRect's source rect in pixel space; dst is the quad's rect in
@@ -545,15 +570,8 @@ void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex, SkFilterM
     const float cy = (q.y0 + q.y1) * 0.5f;
     canvas->save();
     canvas->concat(SkMatrix::MakeAll(1, 0, 0, 0, -1, 2 * cy, 0, 0, 1));
-    canvas->drawImageRect(tex, src, dst, SkSamplingOptions(filter), &paint,
-                          SkCanvas::kStrict_SrcRectConstraint);
+    canvas->drawImageRect(tex, src, dst, sampling, &paint, constraint);
     canvas->restore();
-}
-
-UVRect Renderer::brickUV(int t) const {
-    const int col = t % 4, row = t / 4;  // 4x2 grid, row-major, index = piece id
-    return { (float)col / 4.0f, (float)row / 2.0f,
-             (float)(col + 1) / 4.0f, (float)(row + 1) / 2.0f };
 }
 
 Layout Renderer::computeLayout(uint32_t pw, uint32_t ph) const {
@@ -610,8 +628,18 @@ void Renderer::loadFieldImage() {
         if (m_fieldTex) {
             fieldW = (uint32_t)m_fieldTex->width();
             fieldH = (uint32_t)m_fieldTex->height();
-            fprintf(stderr, "[tetris] field image %ux%u from %s\n",
-                    fieldW, fieldH, path.c_str());
+            // Upload with a mip chain: the artwork is minified on screen
+            // (3300x3000 -> window-sized), so the trilinear sampling needs
+            // the levels to avoid shimmer. On failure keep the raster image
+            // (it uploads lazily without mips; bilinear still works).
+            const char* mips = "raster (mip upload failed)";
+            if (sk_sp<SkImage> mip = SkImages::TextureFromImage(
+                    m_gr.get(), m_fieldTex.get(), skgpu::Mipmapped::kYes)) {
+                m_fieldTex = std::move(mip);
+                mips = "mipmapped";
+            }
+            fprintf(stderr, "[tetris] field image %ux%u from %s (%s)\n",
+                    fieldW, fieldH, path.c_str(), mips);
             return;
         }
     }
@@ -620,66 +648,39 @@ void Renderer::loadFieldImage() {
 }
 
 void Renderer::loadBricks() {
-    // Decode the seven brick textures and pack them into one 4x2 atlas
-    // (index = piece id, row-major). All images must be the same size.
-    std::vector<std::vector<uint8_t>> px(7);
-    uint32_t bw = 0, bh = 0;
+    // Decode the seven brick textures; each becomes its own GPU texture with
+    // a full mip chain (SkImages::TextureFromImage). Per-piece textures (not
+    // one packed atlas) keep one gem's mip levels from bleeding into a
+    // neighbour at coarse LODs — adjacent atlas cells share mip texels.
+    std::vector<sk_sp<SkImage>> texs(7);
     for (int i = 0; i < 7; i++) {
         const std::string candidates[] = {
             exeDir() + std::string("res/") + kBrickFiles[i],
             std::string("res/") + kBrickFiles[i],
         };
-        bool got = false;
+        sk_sp<SkImage> img;
         for (const std::string& path : candidates) {
-            sk_sp<SkImage> img = decodePng(path);
-            if (!img) continue;
-            if (bw == 0) { bw = (uint32_t)img->width(); bh = (uint32_t)img->height(); }
-            if ((uint32_t)img->width() != bw || (uint32_t)img->height() != bh) {
-                fprintf(stderr, "[tetris] brick %s is %ux%u, expected %ux%u; "
-                                "using solid colors for pieces\n",
-                        kBrickFiles[i], (uint32_t)img->width(), (uint32_t)img->height(), bw, bh);
-                return;
-            }
-            // Read the (premultiplied) pixels back into the atlas pack buffer.
-            SkImageInfo info = img->imageInfo();
-            std::vector<uint8_t> buf((size_t)info.width() * info.height() * info.bytesPerPixel());
-            if (!img->readPixels(info, buf.data(), info.minRowBytes(), 0, 0)) return;
-            px[i] = std::move(buf);
-            got = true;
-            break;
+            img = decodePng(path);
+            if (img) break;
         }
-        if (!got) {
+        if (!img) {
             fprintf(stderr, "[tetris] brick %s not found (looked next to the executable "
                             "and in the working directory); using solid colors for pieces\n",
                     kBrickFiles[i]);
             return;
         }
-    }
-
-    // Pack the 4x2 atlas (RGBA8 premultiplied, top row first; v=0 is the top).
-    const uint32_t aw = bw * 4, ah = bh * 2;
-    std::vector<uint8_t> atlasData((size_t)aw * ah * 4, 0);
-    for (int i = 0; i < 7; i++) {
-        const int col = i % 4, row = i / 4;
-        for (uint32_t y = 0; y < bh; y++) {
-            uint8_t* dst =
-                atlasData.data() + (((size_t)(row * bh + y) * aw + col * bw) * 4);
-            const uint8_t* src = px[i].data() + (size_t)y * bw * 4;
-            memcpy(dst, src, (size_t)bw * 4);
+        texs[i] = SkImages::TextureFromImage(m_gr.get(), img.get(),
+                                             skgpu::Mipmapped::kYes);
+        if (!texs[i]) {
+            fprintf(stderr, "[tetris] brick %s mip upload failed; using the raster image\n",
+                    kBrickFiles[i]);
+            texs[i] = std::move(img);
         }
     }
-    SkImageInfo ainfo = SkImageInfo::MakeN32Premul((int)aw, (int)ah,
-                                                   SkColorSpace::MakeSRGB());
-    SkPixmap apm(ainfo, atlasData.data(), aw * 4);
-    m_brickTex = SkImages::RasterFromPixmapCopy(apm);
-    if (!m_brickTex) {
-        fprintf(stderr, "[tetris] brick atlas creation failed; using solid colors for pieces\n");
-        return;
-    }
-    brickW = bw;
-    brickH = bh;
+    m_brickTexs = std::move(texs);
     m_bricksOk = true;
-    fprintf(stderr, "[tetris] brick atlas %ux%u (%ux%u cells, 7 bricks)\n", aw, ah, bw, bh);
+    fprintf(stderr, "[tetris] brick gems %ux%u x7 (mipmapped, trilinear)\n",
+            (uint32_t)m_brickTexs[0]->width(), (uint32_t)m_brickTexs[0]->height());
 }
 
 // Contain-fit: the image keeps its aspect and touches left+right or
