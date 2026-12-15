@@ -249,6 +249,17 @@ target_link_libraries(tetris PRIVATE
     tetrisfront
     ${UI_LINK})
 
+if(WIN32)
+    # Release builds run without a console window (WINDOWS subsystem); Debug
+    # keeps the default CONSOLE subsystem for diagnostics. The explicit entry
+    # keeps main() as the entry point — the WINDOWS subsystem would otherwise
+    # default to WinMainCRTStartup, which does not exist here.
+    target_link_options(tetris PRIVATE
+        "$<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS>"
+        "$<$<CONFIG:Release>:/ENTRY:mainCRTStartup>"
+    )
+endif()
+
 # Resources: the res/ folder is copied next to the executable — the game
 # loads res/field.png relative to the binary at startup.
 add_custom_command(TARGET tetris POST_BUILD
