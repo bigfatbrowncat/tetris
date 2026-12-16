@@ -9,10 +9,10 @@
 //
 //  This header (and frontend/renderer.cpp) owns everything that is identical
 //  on every platform: the scene construction (board, pieces, HUD), the quad
-//  format, the textures (field artwork, brick atlas, font atlas), the
-//  per-frame draw flow, and the screenshot file format. It only calls Skia
-//  (the cross-platform API) and the neutral ui/window.h C API — no platform
-//  conditionals, no OS APIs.
+//  format, the textures (field artwork, the brick/frame SVG raster cache,
+//  font atlas), the per-frame draw flow, and the screenshot file format. It
+//  only calls Skia (the cross-platform API) and the neutral ui/window.h C
+//  API — no platform conditionals, no OS APIs.
 //
 //  The platform-specific parts — creating the GrDirectContext for the
 //  platform's backend (Vulkan / GL-on-ANGLE / Metal), the render surface
@@ -46,25 +46,39 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
+#include <chrono>
 
 #include <SkCanvas.h>
 #include <SkSurface.h>
 #include <gpu/ganesh/GrDirectContext.h>
+#include <modules/svg/include/SkSVGDOM.h>
 
 #include "font.h"
 #include "tetris_backend.h"
 #include "ui/window.h"
+
+class SkSVGDOM;  // Skia's parsed SVG document (the brick/frame sources; the
+                 // full header is only needed in renderer.cpp).
 
 namespace tetris::frontend {
 
 // A linear color (the scene palette and the text colors).
 struct RGB { float r, g, b; };
 // One scene quad: a rect in world coordinates (y up) textured with a rect
-// of the atlas (v down, v0 = top), modulated by an r,g,b color. t is the
-// brick piece id (0-6) for brick gems — each piece is its own texture — and
-// -1 for field/text quads.
-struct Quad { float x0, y0, x1, y1, u0, v0, u1, v1, r, g, b; int t = -1; };
+// of the atlas (v down, v0 = top), modulated by an r,g,b color.
+struct Quad {
+    float x0, y0, x1, y1, u0, v0, u1, v1, r, g, b;
+    // Brick quads only: the index into the rasterized brick-texture cache
+    // (m_brickImgs — one texture per piece color; the brick/frame quads use
+    // the full texture, u/v = 0..1, so this picks WHICH image, not a
+    // sub-rect). -1 for the field/text quads (their image is fixed per pass).
+    int tex = -1;
+    // Alpha modulation of the quad's color (0..1, default 1 = opaque). Only
+    // the glow-mask quads use it (the per-frame fire-like flicker).
+    float a = 1.0f;
+};
 
 // A rectangle in field.png pixel coordinates (top-left origin, y down).
 struct ImageRect { int x0, y0, x1, y1; };
@@ -210,30 +224,43 @@ private:
                  int t = -1);
     void drawText(std::vector<Quad>& v, float x, float y, const std::string& s,
                   const RGB& c, float cell = 1.0f);
-    // Append one tetromino cell as a brick gem: the piece-t texture (or a
-    // solid-color quad from the font atlas when the brick images are
-    // missing), tinted by c. x0,y0 = cell bottom-left, x1,y1 = top-right
-    // (world, y up).
-    void drawBrickCell(float x0, float y0, float x1, float y1, int t,
-                       const RGB& c, float grow = 0.0f);
+    // Append one tetromino cell as a brick gem into dst: the brick SVG
+    // texture of color index t (or a solid-color quad from the font atlas
+    // when the brick SVGs are missing), tinted by c. x0,y0 = cell
+    // bottom-left, x1,y1 = top-right (world, y up).
+    void drawBrickCell(std::vector<Quad>& dst, float x0, float y0, float x1, float y1,
+                       int t, const RGB& c, float grow = 0.0f);
+    // Append one golden frame (res/brick-frame.svg) into dst over the cell
+    // rect (x0,y0 = bottom-left, x1,y1 = top-right, world, y up), untinted
+    // and NOT inflated (the frame edges must stay aligned with the cell
+    // grid). A no-op when the frame texture is unavailable.
+    void drawFrameCell(std::vector<Quad>& dst, float x0, float y0, float x1, float y1);
     // Append the NEXT preview: the 4x4 box with bottom-left (bx,by) and cell
-    // size `cell`, built from brick gems.
+    // size `cell`, built from brick gems into m_nextQuads (drawn over the
+    // NEXT glow mask; solid-color quads from the font atlas when the brick
+    // SVGs are missing).
     void drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
                   float cell, float grow = 0.0f);
     // Append a numeric value in gold, centered in its panel slot.
     void drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits);
     void drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
                      const std::string& sub, float grow = 0.0f);
-    // Build the scene: brick cells (locked grid, ghost, piece, NEXT) go into
-    // m_brickQuads; HUD text and overlays into m_quads.
-    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow);
+    // Build the scene: the golden frames (around the locked cells + the ghost
+    // shadow) go into m_frameQuads, drawn behind all bricks; the locked
+    // cells' gems into m_brickQuads, the NEXT preview's gems into m_nextQuads
+    // and the falling piece's into m_pieceQuads (both over the glow masks);
+    // HUD text and overlays into m_quads. Also maintains the glow masks
+    // (m_glowPiece / m_glowNext) for the falling piece and the NEXT preview.
+    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow,
+                    float pxPerUnit);
     // Draw one scene quad into the canvas (the world CTM is already
     // concatenated): the per-quad UV rect maps the quad's (grown) rect to the
     // texture rect, the paint color modulates the premultiplied texture — the
     // same composition as the old bgfx shader (premultiplied texture * vertex
-    // color, src-over over the opaque clear). constraint defaults to strict
-    // (never sample outside src — required for glyph atlases — but it drops
-    // mipmaps); pass kFast for full-rect draws of a mipmapped image.
+    // color, src-over over the opaque clear). The quad's alpha (q.a) scales
+    // the paint's alpha. constraint defaults to strict (never sample outside
+    // src — required for glyph atlases — but it drops mipmaps); pass kFast
+    // for full-rect draws of a mipmapped image.
     void drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
                   SkSamplingOptions sampling,
                   SkCanvas::SrcRectConstraint constraint =
@@ -245,10 +272,42 @@ private:
     // Load res/field.png (next to the executable) into a texture.
     // A failure is non-fatal: the game renders without the background.
     void loadFieldImage();
-    // Load the seven res/brick-<color>.png textures, one mipmapped GPU
-    // texture each (index = piece id). A failure is non-fatal: pieces render
-    // as solid-color quads instead.
+    // Parse the seven res/brick-<color>.svg and res/brick-frame.svg into
+    // SkSVGDOMs (once, at init). A missing brick SVG is non-fatal: the
+    // pieces render as solid-color quads instead; a missing frame SVG only
+    // drops the frames (the ghost falls back to the dimmed gem).
     void loadBricks();
+    // Rasterize the parsed SVG DOMs into textures at the current board-cell
+    // pixel size (re-run on every window size change, so the gems stay sharp
+    // at any size); the raster SkImages are cached and uploaded to the GPU
+    // lazily on first draw. Called from render() on the resize path. Also
+    // invalidates the glow masks (they are rasterized at the cell size).
+    void rasterizeBricks(uint32_t pw, uint32_t ph);
+    // One glowing shape (the falling piece / the NEXT preview): the cells
+    // (grid coords, y down — the rebuild key), the composited glow-mask
+    // texture (updateGlowMask), and the world rect (y up) the mask maps to:
+    // the cells' bbox inflated by the glow box's overhang past the cells.
+    // valid = there is something to draw this frame (the piece exists and
+    // has in-bounds cells / the NEXT preview has cells).
+    struct GlowShape {
+        std::vector<std::pair<int, int>> cells;
+        sk_sp<SkImage> mask;
+        RectF rect{};
+        bool valid = false;
+    };
+    // (Re)build one glow mask (g) from the shape's cells (grid coords; the
+    // rebuild key — when the cells are unchanged the cached mask is kept):
+    // the union of the per-cell glow boxes (res/brick-glowing.svg, bigger
+    // than the cell, centers aligned), additively composited (kPlus) — the
+    // overlapping glows merge into a maximum color, so the mask is white
+    // inside the shape and yellow-to-transparent at its edges. The mask
+    // texture spans the union of the glow boxes: (nx-1)*cw + boxW wide.
+    // cw/ch are the cell sizes in world units, pxPerUnit the world-to-pixel
+    // scale, box the glow box texture to composite (m_glowBoxImg for board
+    // cells, m_glowBoxImgNext for the smaller NEXT preview cells — the halo
+    // must scale with the cells it glows).
+    void updateGlowMask(GlowShape& g, const std::vector<std::pair<int, int>>& cells,
+                        float cw, float ch, float pxPerUnit, const SkImage* box);
     // Append the field background quad (contain-fit to the window, centered)
     // in world space. The window center maps to world (13,13) with
     // min(pw,ph)/26 px per world unit (the world CTM in render()), so the
@@ -259,21 +318,53 @@ private:
     // --- state ---------------------------------------------------------------
     bool ok = false;
 
-    // Frame scene assembly: text/HUD (font atlas) and brick gems (per-piece
-    // textures); the two passes use different textures.
+    // Frame scene assembly: text/HUD (font atlas), the golden frames
+    // (frame SVG texture), and the brick gems (per-color SVG textures —
+    // locked cells, NEXT preview, falling piece); the passes use different
+    // images.
     std::vector<Quad> m_quads;
+    std::vector<Quad> m_frameQuads;
     std::vector<Quad> m_brickQuads;
+    std::vector<Quad> m_nextQuads;
+    std::vector<Quad> m_ghostQuads;
+    std::vector<Quad> m_pieceQuads;
     // Font atlas (built at init, 128x72, the 5x7 glyphs + the white strip).
     sk_sp<SkImage> m_fontAtlas;
     // Field background (res/field.png), drawn under the scene; null when the
     // image could not be loaded.
     sk_sp<SkImage> m_fieldTex;
     uint32_t fieldW = 0, fieldH = 0;
-    // The seven res/brick-<color>.png gems, one mipmapped GPU texture each
-    // (index = piece id). Empty when the images could not be loaded (the
-    // pieces then render as solid-color quads from the font atlas).
-    std::vector<sk_sp<SkImage>> m_brickTexs;
+    // The parsed brick/frame SVGs (loadBricks, once at init) and their
+    // rasterized textures (rasterizeBricks, re-run on every resize at the
+    // current board-cell pixel size). m_brickImgs is indexed by piece color
+    // (0..6); m_frameImg is the golden frame. Null when the SVGs could not
+    // be loaded (the pieces then render as solid-color quads from the font
+    // atlas, and the ghost as the dimmed gem).
+    std::vector<sk_sp<SkSVGDOM>> m_svgDoms;
+    sk_sp<SkSVGDOM> m_frameDom;
+    std::vector<sk_sp<SkImage>> m_brickImgs;
+    sk_sp<SkImage> m_frameImg;
     bool m_bricksOk = false;
+    bool m_frameOk = false;
+    // The glow box (res/brick-glowing.svg, 240x240 viewBox — its gem matches
+    // the 220x219 brick art, centered, with the blurred halo extending past
+    // it): parsed with the bricks, rasterized into m_glowBoxImg at the cell
+    // size (with a margin so the blur tails are not clipped), and composited
+    // into the per-shape glow masks. Optional: a missing glow SVG only drops
+    // the glow (the pieces render as before).
+    sk_sp<SkSVGDOM> m_glowDom;
+    sk_sp<SkImage> m_glowBoxImg;
+    // The same glow box rasterized at the NEXT preview's cell size (smaller
+    // than a board cell): the NEXT halo must be proportionally smaller than
+    // the board's, so it gets its own box texture.
+    sk_sp<SkImage> m_glowBoxImgNext;
+    bool m_glowOk = false;
+    // The falling piece's and the NEXT preview's glow masks (updated in
+    // buildScene, drawn in render() over the frames, under the gems).
+    GlowShape m_glowPiece, m_glowNext;
+    // The flicker's time base (set at init; the glow opacity is a function of
+    // the elapsed time — see glowFlicker).
+    std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
 };
 
 // Write a 24-bit BMP from 4-byte pixels (RGBA premultiplied; the alpha is 255

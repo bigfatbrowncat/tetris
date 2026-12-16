@@ -22,14 +22,21 @@
 #include <SkPixmap.h>
 #include <SkSamplingOptions.h>
 #include <SkShader.h>
+#include <SkStream.h>
 #include <codec/SkCodec.h>
 #include <core/SkData.h>
 #include <gpu/ganesh/SkImageGanesh.h>
+#include <modules/svg/include/SkSVGDOM.h>
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -106,17 +113,54 @@ const ImageRect kLevelSlot {2560,  1240, 3190,  1400};  // LEVEL value area
 const ImageRect kLinesSlot {2575,  1670, 3180,  1780};  // LINES value area
 const ImageRect kNextSlot  {2590,  2140, 3155,  2495};  // NEXT preview area
 
-// The seven brick textures (res/brick-<color>.png), indexed by piece id
-// (the same color mapping as kColor): 0 I, 1 O, 2 T, 3 S, 4 Z, 5 J, 6 L.
+// The seven brick SVGs (res/brick-<color>.svg), indexed by piece id (the
+// same color mapping as kColor): 0 I, 1 O, 2 T, 3 S, 4 Z, 5 J, 6 L. They are
+// parsed once at init (loadBricks) and rasterized into textures at the
+// current board-cell pixel size on every window size change (rasterizeBricks)
+// — the SVGs are the source of truth; no PNGs are shipped. The golden frame
+// around the fallen bricks / the ghost shadow is res/brick-frame.svg.
 const char* const kBrickFiles[7] = {
-    "brick-teal.png",     // I
-    "brick-yellow.png",   // O
-    "brick-violet.png",   // T
-    "brick-green.png",    // S
-    "brick-red.png",      // Z
-    "brick-blue.png",     // J
-    "brick-orange.png",   // L
+    "brick-teal.svg",     // I
+    "brick-yellow.svg",   // O
+    "brick-violet.svg",   // T
+    "brick-green.svg",    // S
+    "brick-red.svg",      // Z
+    "brick-blue.svg",     // J
+    "brick-orange.svg",   // L
 };
+const char* const kFrameFile = "brick-frame.svg";
+// The glow box (res/brick-glowing.svg): the falling piece's and the NEXT
+// preview's halo, composited into a mask and painted under the (unlanded)
+// bricks, over the frames. The ghost shadow does not glow (only its golden
+// frame). Optional (missing file -> no glow).
+const char* const kGlowFile = "brick-glowing.svg";
+
+// The shared SVG viewBox of the brick and frame art (user units). The
+// rasterized textures map this box onto the board cell's pixel size.
+constexpr float kSvgW = 220.0f, kSvgH = 219.0f;
+
+// The glow SVG's viewBox is 240x240 (its gem matches the 220x219 brick art,
+// centered, with the blurred halo extending past it). The glow box texture
+// covers the viewBox expanded by kGlowMargin units on every side (kGlowSpan
+// = 240 + 2*kGlowMargin), so the blur tails are not clipped; per cell it is
+// drawn cw*kGlowSpan/kSvgW x ch*kGlowSpan/kSvgH, centered on the cell.
+constexpr float kGlowView = 240.0f;
+constexpr float kGlowMargin = 10.0f;
+constexpr float kGlowSpan = kGlowView + 2.0f * kGlowMargin;
+
+// The glow's per-frame opacity: a fire-like flicker — several INCOMMENSURATE
+// sine waves summed together (no common period), so the result is smooth but
+// never repeats, with the slow waves drifting the brightness and the fast
+// ones licking at it. Range ~[0.23, 0.97].
+float glowFlicker(float t) {
+    const float f = 0.60f
+                  + 0.050f * sinf(t *  3.10f + 0.90f)
+                  + 0.120f * sinf(t *  7.10f)
+                  + 0.090f * sinf(t * 12.70f + 1.30f)
+                  + 0.060f * sinf(t * 19.30f + 4.10f)
+                  + 0.045f * sinf(t * 29.70f + 2.60f);
+    return std::clamp(f, 0.0f, 1.0f);
+}
 
 // The directory containing the executable, with a trailing path separator
 // (empty when it cannot be determined). Replaces the old bx::Dir::Executable
@@ -164,6 +208,22 @@ sk_sp<SkImage> decodePng(const std::string& path) {
     }
     SkPixmap pm(info, buf.data(), info.minRowBytes());
     return SkImages::RasterFromPixmapCopy(pm);
+}
+
+// Parse one SVG file (looked up by the caller) into an SkSVGDOM; the DOM is
+// parsed once and rasterized into textures at the current cell size on every
+// resize (Renderer::rasterizeBricks). Returns nullptr on any failure. The
+// container size pins the DOM's viewport to its viewBox (the frame SVG
+// carries no width/height attributes; the bricks declare the same box in
+// absolute units, where the call is a no-op; the glow SVG declares the 240x240
+// box, passed in by the caller).
+sk_sp<SkSVGDOM> parseSvg(const std::string& path, float vw, float vh) {
+    std::unique_ptr<SkFILEStream> stream = SkFILEStream::Make(path.c_str());
+    if (!stream) return nullptr;
+    sk_sp<SkSVGDOM> dom = SkSVGDOM::MakeFromStream(*stream);
+    if (!dom) return nullptr;
+    dom->setContainerSize(SkSize::Make(vw, vh));
+    return dom;
 }
 
 }  // namespace
@@ -270,16 +330,24 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
         if (!platformResize(pw, ph)) return false;
         lastW = pw;
         lastH = ph;
+        // The board cell's pixel size changed with the window: re-rasterize
+        // the brick/frame SVGs into the texture cache (a no-op between sizes
+        // — the cached textures are reused every frame).
+        rasterizeBricks(pw, ph);
     }
     const Layout L = computeLayout(pw, ph);
     m_quads.clear();
+    m_frameQuads.clear();
     m_brickQuads.clear();
+    m_nextQuads.clear();
+    m_ghostQuads.clear();
+    m_pieceQuads.clear();
     // Per-side inflation for the solid/brick quads (world units). The scene
     // spans min(pw,ph) pixels over 26 world units (the world CTM below), so
     // kSolidGrowPx of screen space is kSolidGrowPx/scale world units.
     const float scale = (float)(pw < ph ? pw : ph) / 26.0f;
     const float grow = scale > 0.0f ? kSolidGrowPx / scale : 0.0f;
-    buildScene(L, s, grow);
+    buildScene(L, s, grow, scale);
 
     // Per-frame view setup (the Metal nextDrawable + surface wrap; the GL
     // context bind). Must run before the canvas is obtained: it (re)creates
@@ -319,17 +387,73 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
                      SkCanvas::kFast_SrcRectConstraint);
         submitted = true;
     }
-    // 2) Brick gems: locked cells, ghost, current piece, NEXT preview. Each
-    //    gem is its own mipmapped texture (q.t), so one gem's mip chain can
-    //    never bleed into a neighbour the way an atlas's would.
-    if (m_bricksOk && !m_brickQuads.empty()) {
-        for (const Quad& q : m_brickQuads) {
-            drawQuad(canvas, q, m_brickTexs[q.t].get(), kTrilinear,
-                     SkCanvas::kFast_SrcRectConstraint);
+    // 2) The golden frames around the fallen bricks — behind ALL bricks.
+    if (m_frameOk && m_frameImg && !m_frameQuads.empty()) {
+        for (const Quad& q : m_frameQuads) {
+            drawQuad(canvas, q, m_frameImg.get(), SkFilterMode::kLinear);
         }
         submitted = true;
     }
-    // 3) Text/HUD (font atlas). When the brick images are missing the brick
+    // 3) Brick gems: the locked cells (the NEXT preview's gems are drawn
+    //    over the NEXT glow, in its own pass below).
+    if (m_bricksOk && !m_brickQuads.empty()) {
+        for (const Quad& q : m_brickQuads) {
+            SkImage* tex = (q.tex >= 0 && q.tex < (int)m_brickImgs.size())
+                               ? m_brickImgs[q.tex].get() : nullptr;
+            if (!tex) continue;
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
+        }
+        submitted = true;
+    }
+    // 4) The ghost's golden frame (the shadow): where the shadow was painted —
+    //    over the fallen stack, under the falling piece, which overlaps the
+    //    frame it is about to land on. The shadow does not glow.
+    if (m_frameOk && m_frameImg && !m_ghostQuads.empty()) {
+        for (const Quad& q : m_ghostQuads) {
+            drawQuad(canvas, q, m_frameImg.get(), SkFilterMode::kLinear);
+        }
+        submitted = true;
+    }
+    // 5) The glow masks (the falling piece's and the NEXT preview's halo,
+    //    composited from the glow boxes in buildScene): above the frames,
+    //    below the bricks, with the fire-like flicker (a sum of incommensurate
+    //    sines — smooth but random-looking). The glow disappears with the
+    //    piece: the locked cells carry frames, never glow; the ghost shadow
+    //    carries a frame, never glow.
+    if (m_glowOk && m_glowBoxImg) {
+        const float t = std::chrono::duration<float>(
+            std::chrono::steady_clock::now() - m_glowStart).count();
+        const float flick = glowFlicker(t);
+        for (const GlowShape* g : { &m_glowPiece, &m_glowNext }) {
+            if (!g->valid || !g->mask) continue;
+            Quad q{g->rect.x0, g->rect.y0, g->rect.x1, g->rect.y1,
+                   0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1, flick};
+            drawQuad(canvas, q, g->mask.get(), SkFilterMode::kLinear);
+            submitted = true;
+        }
+    }
+    // 6) The falling piece, over the ghost frame and its glow.
+    if (m_bricksOk && !m_pieceQuads.empty()) {
+        for (const Quad& q : m_pieceQuads) {
+            SkImage* tex = (q.tex >= 0 && q.tex < (int)m_brickImgs.size())
+                               ? m_brickImgs[q.tex].get() : nullptr;
+            if (!tex) continue;
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
+        }
+        submitted = true;
+    }
+    // 7) The NEXT preview's gems, over the NEXT glow mask (the glow is below
+    //    them, same as the falling piece).
+    if (m_bricksOk && !m_nextQuads.empty()) {
+        for (const Quad& q : m_nextQuads) {
+            SkImage* tex = (q.tex >= 0 && q.tex < (int)m_brickImgs.size())
+                               ? m_brickImgs[q.tex].get() : nullptr;
+            if (!tex) continue;
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
+        }
+        submitted = true;
+    }
+    // 8) Text/HUD (font atlas). When the brick SVGs are missing the brick
     //    cells land here too (solid quads from the atlas's white strip).
     if (!m_quads.empty()) {
         for (const Quad& q : m_quads) {
@@ -424,17 +548,27 @@ void Renderer::drawText(std::vector<Quad>& v, float x, float y, const std::strin
     }
 }
 
-void Renderer::drawBrickCell(float x0, float y0, float x1, float y1, int t,
-                             const RGB& c, float grow) {
+void Renderer::drawBrickCell(std::vector<Quad>& dst, float x0, float y0,
+                             float x1, float y1, int t, const RGB& c, float grow) {
     if (m_bricksOk) {
-        // Full-rect UVs: each piece is its own (mipmapped) texture, so the
-        // quad samples the whole gem image; t selects which one.
-        addQuad(m_brickQuads, x0, y0, x1, y1, UVRect{0.0f, 0.0f, 1.0f, 1.0f},
-                c.r, c.g, c.b, grow, t);
+        // The whole (texW x texH) texture, selected by the piece color.
+        addQuad(dst, x0, y0, x1, y1, UVRect{0.0f, 0.0f, 1.0f, 1.0f},
+                c.r, c.g, c.b, grow);
+        dst.back().tex = t;
     } else {
-        // No brick images: solid-color quad from the font atlas's white strip.
+        // No brick SVGs: solid-color quad from the font atlas's white strip.
         addQuad(m_quads, x0, y0, x1, y1, solidUV(), c.r, c.g, c.b, grow);
     }
+}
+
+// The golden frame over a cell (the frame texture, untinted). NOT inflated
+// (grow = 0): the frame edges must stay aligned with the cell grid — the
+// bricks' own kSolidGrowPx inflation covers the frame's inner edge instead.
+void Renderer::drawFrameCell(std::vector<Quad>& dst, float x0, float y0,
+                             float x1, float y1) {
+    if (!m_frameOk || !m_frameImg) return;
+    addQuad(dst, x0, y0, x1, y1, UVRect{0.0f, 0.0f, 1.0f, 1.0f},
+            1.0f, 1.0f, 1.0f, 0.0f);
 }
 
 void Renderer::drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
@@ -444,7 +578,7 @@ void Renderer::drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
         float x0 = bx + dx * cell, x1 = bx + (dx + 1) * cell;
         float yBot = by + (3 - dy) * cell, yTop = by + (4 - dy) * cell;
         RGB c = m_bricksOk ? kWhite : kColor[cells[i].color];
-        drawBrickCell(x0, yBot, x1, yTop, cells[i].color, c, grow);
+        drawBrickCell(m_nextQuads, x0, yBot, x1, yTop, cells[i].color, c, grow);
     }
 }
 
@@ -471,7 +605,8 @@ void Renderer::drawOverlay(std::vector<Quad>& v, const Layout& L, const std::str
     drawText(v, cx - (float)sub.size() * 0.5f * cw, cy - ch, sub, kOverlaySub, 0.55f * cw);
 }
 
-void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow) {
+void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow,
+                          float pxPerUnit) {
     // Per-axis cell size: the glass is not exactly 1:2 (its aspect ~0.53 vs
     // the board's 0.5), so the gems are slightly wider than tall — accepted
     // in favor of the grid filling the glass exactly.
@@ -483,27 +618,39 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
                      L.board.x0 + (x + 1) * cw, L.board.y0 + (H - y) * ch};
     };
 
-    // Locked cells as brick gems; empty cells stay transparent so the
-    // glass bricks of the artwork show through. Inflated (kSolidGrowPx) so
-    // adjacent gems never open a rasterization crack.
+    // Locked cells: the golden frame around each fallen brick (m_frameQuads —
+    // drawn behind ALL bricks, so adjacent frames merge into one band around
+    // the stack), then the brick gem itself (inflated kSolidGrowPx so
+    // adjacent gems never open a rasterization crack). Empty cells stay
+    // transparent so the glass bricks of the artwork show through.
     for (int y = 0; y < H; y++) {
         for (int x = 0; x < W; x++) {
             int val = s.grid[y][x];
             if (val == EMPTY) continue;
             RectF r = cellRect(x, y);
+            drawFrameCell(m_frameQuads, r.x0, r.y0, r.x1, r.y1);
             RGB c = m_bricksOk ? kWhite : kColor[val];
-            drawBrickCell(r.x0, r.y0, r.x1, r.y1, val, c, grow);
+            drawBrickCell(m_brickQuads, r.x0, r.y0, r.x1, r.y1, val, c, grow);
         }
     }
 
-    // Ghost (darkened gem) first, current piece (full-color gem) over it.
+    // Ghost: the golden frame of the landing spot (m_ghostQuads — drawn over
+    // the fallen bricks' gems, under the falling piece, which overlaps the
+    // frame it is about to land on). Without the frame texture the ghost
+    // falls back to the old dimmed gem (into m_pieceQuads, so it stays under
+    // the current piece). Then the current piece (full-color gems) over both.
     if (s.pieceColor >= 0) {
         for (int i = 0; i < 4; i++) {
             int gx = s.ghost[i].x, gy = s.ghost[i].y;
             if (gy >= 0 && gy < H && gx >= 0 && gx < W && s.grid[gy][gx] == EMPTY) {
                 RectF r = cellRect(gx, gy);
-                RGB c = kColorDim[s.ghost[i].color];
-                drawBrickCell(r.x0, r.y0, r.x1, r.y1, s.ghost[i].color, c, grow);
+                if (m_frameOk) {
+                    drawFrameCell(m_ghostQuads, r.x0, r.y0, r.x1, r.y1);
+                } else {
+                    RGB c = kColorDim[s.ghost[i].color];
+                    drawBrickCell(m_pieceQuads, r.x0, r.y0, r.x1, r.y1,
+                                  s.ghost[i].color, c, grow);
+                }
             }
         }
         for (int i = 0; i < 4; i++) {
@@ -511,9 +658,49 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             if (py >= 0 && py < H && px >= 0 && px < W) {
                 RectF r = cellRect(px, py);
                 RGB c = m_bricksOk ? kWhite : kColor[s.piece[i].color];
-                drawBrickCell(r.x0, r.y0, r.x1, r.y1, s.piece[i].color, c, grow);
+                drawBrickCell(m_pieceQuads, r.x0, r.y0, r.x1, r.y1,
+                              s.piece[i].color, c, grow);
             }
         }
+    }
+
+    // Glow mask (res/brick-glowing.svg): under the falling piece, over the
+    // frames, below the bricks. The mask is the additive composite of the
+    // shape's glow boxes (updateGlowMask); here we collect the piece's cells
+    // (the mask's rebuild key) and the world rect the mask maps to — the
+    // cells' bbox inflated by the glow box's overhang past the cells
+    // ((kGlowSpan/kSvgW - 1)/2 of the cell size per side). The ghost shadow
+    // does not glow (only its golden frame); the NEXT preview's glow is built
+    // where the preview is laid out (below).
+    m_glowPiece.valid = false;
+    m_glowNext.valid = false;
+    if (m_glowOk && m_glowBoxImg && s.pieceColor >= 0) {
+        const float infX = cw * (kGlowSpan / kSvgW - 1.0f) * 0.5f;
+        const float infY = ch * (kGlowSpan / kSvgH - 1.0f) * 0.5f;
+        std::vector<std::pair<int, int>> pieceCells;
+        for (int i = 0; i < 4; i++) {
+            int px = s.piece[i].x, py = s.piece[i].y;
+            if (py >= 0 && py < H && px >= 0 && px < W)
+                pieceCells.push_back({px, py});
+        }
+        auto fillGlow = [&](GlowShape& g, const std::vector<std::pair<int, int>>& cells) {
+            updateGlowMask(g, cells, cw, ch, pxPerUnit, m_glowBoxImg.get());
+            if (!g.mask || cells.empty()) return;
+            // The cells' world bbox (cellRect: grid y=0 is the top row).
+            float x0 = cellRect(cells[0].first, cells[0].second).x0;
+            float x1 = x0 + cw, y0 = cellRect(cells[0].first, cells[0].second).y0;
+            float y1 = y0 + ch;
+            for (const auto& c : cells) {
+                RectF r = cellRect(c.first, c.second);
+                x0 = std::min(x0, r.x0);
+                y0 = std::min(y0, r.y0);
+                x1 = std::max(x1, r.x1);
+                y1 = std::max(y1, r.y1);
+            }
+            g.rect = RectF{x0 - infX, y0 - infY, x1 + infX, y1 + infY};
+            g.valid = true;
+        };
+        fillGlow(m_glowPiece, pieceCells);
     }
 
     // HUD values: gold text centered in the artwork's right-side panels
@@ -525,8 +712,42 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
     // NEXT preview: a 4x4 box of gems centered in the NEXT panel.
     const float nextW = L.next.x1 - L.next.x0, nextH = L.next.y1 - L.next.y0;
     const float ncell = std::min(nextW, nextH) * 0.8f / 4.0f;
-    drawNext(s.next, (L.next.x0 + L.next.x1) * 0.5f - 2.0f * ncell,
-             (L.next.y0 + L.next.y1) * 0.5f - 2.0f * ncell, ncell, grow);
+    const float nbx = (L.next.x0 + L.next.x1) * 0.5f - 2.0f * ncell;
+    const float nby = (L.next.y0 + L.next.y1) * 0.5f - 2.0f * ncell;
+    drawNext(s.next, nbx, nby, ncell, grow);
+
+    // The NEXT preview's glow: the same additive mask under its gems (drawn
+    // in render()'s glow pass, over the panel artwork, under the gems). The
+    // mask is composited from the preview-sized glow box (m_glowBoxImgNext —
+    // the halo scales with the cells it glows); the cells are the preview's
+    // local 4x4 coords (the mask's rebuild key). The world rect follows
+    // drawNext's mapping (x: [nbx + dx*ncell, nbx + (dx+1)*ncell];
+    // y: [nby + (3-dy)*ncell, nby + (4-dy)*ncell], y up in world) inflated by
+    // the glow box's overhang past the cells.
+    if (m_glowOk && m_glowBoxImgNext) {
+        const float infXN = ncell * (kGlowSpan / kSvgW - 1.0f) * 0.5f;
+        const float infYN = ncell * (kGlowSpan / kSvgH - 1.0f) * 0.5f;
+        std::vector<std::pair<int, int>> nextCells;
+        int dx0 = 4, dx1 = -1, dy0 = 4, dy1 = -1;
+        for (int i = 0; i < 4; i++) {
+            const int dx = s.next[i].x, dy = s.next[i].y;
+            nextCells.push_back({dx, dy});
+            dx0 = std::min(dx0, dx);
+            dx1 = std::max(dx1, dx);
+            dy0 = std::min(dy0, dy);
+            dy1 = std::max(dy1, dy);
+        }
+        updateGlowMask(m_glowNext, nextCells, ncell, ncell, pxPerUnit,
+                       m_glowBoxImgNext.get());
+        if (m_glowNext.mask) {
+            const float x0 = nbx + dx0 * ncell;
+            const float x1 = nbx + (dx1 + 1) * ncell;
+            const float y0 = nby + (3 - dy1) * ncell;
+            const float y1 = nby + (4 - dy0) * ncell;
+            m_glowNext.rect = RectF{x0 - infXN, y0 - infYN, x1 + infXN, y1 + infYN};
+            m_glowNext.valid = true;
+        }
+    }
 
     // Overlays (dim the board rect only).
     if (s.gameOver) drawOverlay(m_quads, L, "GAME OVER", "r restart  -  q quit", grow);
@@ -564,7 +785,8 @@ void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
     const SkRect src = SkRect::MakeLTRB(q.u0 * tw, q.v0 * th, q.u1 * tw, q.v1 * th);
     const SkRect dst = SkRect::MakeLTRB(q.x0, q.y0, q.x1, q.y1);
     SkPaint paint;
-    paint.setColor(SkColorSetARGB(0xFF,
+    const int ai = (int)(std::clamp(q.a, 0.0f, 1.0f) * 255.0f);
+    paint.setColor(SkColorSetARGB(ai,
                                   (int)(q.r * 255.0f), (int)(q.g * 255.0f),
                                   (int)(q.b * 255.0f)));
     const float cy = (q.y0 + q.y1) * 0.5f;
@@ -648,39 +870,254 @@ void Renderer::loadFieldImage() {
 }
 
 void Renderer::loadBricks() {
-    // Decode the seven brick textures; each becomes its own GPU texture with
-    // a full mip chain (SkImages::TextureFromImage). Per-piece textures (not
-    // one packed atlas) keep one gem's mip levels from bleeding into a
-    // neighbour at coarse LODs — adjacent atlas cells share mip texels.
-    std::vector<sk_sp<SkImage>> texs(7);
+    // Parse the seven brick SVGs, the frame SVG and the glow SVG into
+    // SkSVGDOMs (once). The rasterization into textures happens per window
+    // size in rasterizeBricks(); the DOMs are reused for every resize.
+    m_svgDoms.assign(7, nullptr);
     for (int i = 0; i < 7; i++) {
         const std::string candidates[] = {
             exeDir() + std::string("res/") + kBrickFiles[i],
             std::string("res/") + kBrickFiles[i],
         };
-        sk_sp<SkImage> img;
         for (const std::string& path : candidates) {
-            img = decodePng(path);
-            if (img) break;
+            m_svgDoms[i] = parseSvg(path, kSvgW, kSvgH);
+            if (m_svgDoms[i]) break;
         }
-        if (!img) {
-            fprintf(stderr, "[tetris] brick %s not found (looked next to the executable "
+        if (!m_svgDoms[i]) {
+            fprintf(stderr, "[tetris] brick svg %s not found (looked next to the executable "
                             "and in the working directory); using solid colors for pieces\n",
                     kBrickFiles[i]);
+            m_svgDoms.clear();
             return;
         }
-        texs[i] = SkImages::TextureFromImage(m_gr.get(), img.get(),
-                                             skgpu::Mipmapped::kYes);
-        if (!texs[i]) {
-            fprintf(stderr, "[tetris] brick %s mip upload failed; using the raster image\n",
-                    kBrickFiles[i]);
-            texs[i] = std::move(img);
+    }
+    m_bricksOk = true;
+
+    const std::string frameCandidates[] = {
+        exeDir() + std::string("res/") + kFrameFile,
+        std::string("res/") + kFrameFile,
+    };
+    for (const std::string& path : frameCandidates) {
+        m_frameDom = parseSvg(path, kSvgW, kSvgH);
+        if (m_frameDom) break;
+    }
+    m_frameOk = (m_frameDom != nullptr);
+    if (!m_frameOk) {
+        fprintf(stderr, "[tetris] frame svg %s not found (looked next to the executable "
+                        "and in the working directory); the bricks render without frames\n",
+                kFrameFile);
+    }
+
+    const std::string glowCandidates[] = {
+        exeDir() + std::string("res/") + kGlowFile,
+        std::string("res/") + kGlowFile,
+    };
+    for (const std::string& path : glowCandidates) {
+        m_glowDom = parseSvg(path, kGlowView, kGlowView);
+        if (m_glowDom) break;
+    }
+    m_glowOk = (m_glowDom != nullptr);
+    if (!m_glowOk) {
+        fprintf(stderr, "[tetris] glow svg %s not found (looked next to the executable "
+                        "and in the working directory); the pieces render without the glow\n",
+                kGlowFile);
+    }
+    fprintf(stderr, "[tetris] parsed 7 brick svgs + frame svg + glow svg: %s\n",
+            m_frameOk ? "ok" : "frame missing");
+}
+
+// Rasterize the parsed SVG DOMs into textures at the board cell's current
+// pixel size (the cell's world size under the world CTM: min(pw,ph)/26 px
+// per world unit). Re-run on every window size change; the raster SkImages
+// are cached and the GPU backend uploads each once, so the per-frame cost
+// stays a plain textured draw. A rasterization failure degrades to the
+// solid-color fallback (bricks) / no frames.
+void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
+    if (!m_bricksOk && !m_frameOk && !m_glowOk) return;
+
+    // The cell's pixel size at this window size.
+    const Layout L = computeLayout(pw, ph);
+    const float pxPerUnit = (float)(pw < ph ? pw : ph) / 26.0f;
+    const float cwPx = (L.board.x1 - L.board.x0) / (float)W * pxPerUnit;
+    const float chPx = (L.board.y1 - L.board.y0) / (float)H * pxPerUnit;
+    const int texW = std::max(1, (int)std::lround(cwPx));
+    const int texH = std::max(1, (int)std::lround(chPx));
+
+    auto rasterize = [&](const SkSVGDOM* dom) -> sk_sp<SkImage> {
+        if (!dom) return nullptr;
+        SkImageInfo info = SkImageInfo::MakeN32Premul(texW, texH,
+                                                      SkColorSpace::MakeSRGB());
+        sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+        if (!surf) return nullptr;
+        SkCanvas* c = surf->getCanvas();
+        c->clear(SK_ColorTRANSPARENT);
+        // Map the SVG's 220x219 viewBox onto the texture.
+        c->scale((float)texW / kSvgW, (float)texH / kSvgH);
+        dom->render(c);
+        return surf->makeImageSnapshot();
+    };
+
+    if (m_bricksOk) {
+        m_brickImgs.assign(7, nullptr);
+        for (int i = 0; i < 7; i++) {
+            m_brickImgs[i] = rasterize(m_svgDoms[i].get());
+            if (!m_brickImgs[i]) {
+                fprintf(stderr, "[tetris] brick svg rasterization failed at %dx%d; "
+                                "using solid colors for pieces\n", texW, texH);
+                m_brickImgs.clear();
+                m_bricksOk = false;
+                break;
+            }
         }
     }
-    m_brickTexs = std::move(texs);
-    m_bricksOk = true;
-    fprintf(stderr, "[tetris] brick gems %ux%u x7 (mipmapped, trilinear)\n",
-            (uint32_t)m_brickTexs[0]->width(), (uint32_t)m_brickTexs[0]->height());
+    if (m_frameOk) {
+        m_frameImg = rasterize(m_frameDom.get());
+        if (!m_frameImg) {
+            fprintf(stderr, "[tetris] frame svg rasterization failed at %dx%d; "
+                            "the bricks render without frames\n", texW, texH);
+            m_frameOk = false;
+        }
+    }
+    // The glow box: the same density as the brick art (the glow SVG's gem
+    // matches the 220x219 brick box, centered), over the kGlowSpan-wide box
+    // (the viewBox + margin), so the texture is (kGlowSpan/kSvgW x
+    // kGlowSpan/kSvgH) times the brick texture's size. The glow masks are
+    // rasterized at the cell size too: drop them (the cells key no longer
+    // matches) so buildScene rebuilds them at the new size.
+    m_glowPiece.cells.clear();
+    m_glowPiece.mask = nullptr;
+    m_glowPiece.valid = false;
+    m_glowNext.cells.clear();
+    m_glowNext.mask = nullptr;
+    m_glowNext.valid = false;
+    if (m_glowOk) {
+        const int gwTex = std::max(1, (int)std::lround(texW * kGlowSpan / kSvgW));
+        const int ghTex = std::max(1, (int)std::lround(texH * kGlowSpan / kSvgH));
+        SkImageInfo info = SkImageInfo::MakeN32Premul(gwTex, ghTex,
+                                                      SkColorSpace::MakeSRGB());
+        sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+        if (surf) {
+            SkCanvas* c = surf->getCanvas();
+            c->clear(SK_ColorTRANSPARENT);
+            // Map the SVG box [-kGlowMargin, kGlowView+kGlowMargin] onto the
+            // texture (the translate puts SVG (0,0) at the margin).
+            c->scale((float)gwTex / kGlowSpan, (float)ghTex / kGlowSpan);
+            c->translate(kGlowMargin, kGlowMargin);
+            m_glowDom->render(c);
+            m_glowBoxImg = surf->makeImageSnapshot();
+        }
+        if (!m_glowBoxImg) {
+            fprintf(stderr, "[tetris] glow svg rasterization failed at %dx%d; "
+                            "the pieces render without the glow\n", gwTex, ghTex);
+            m_glowOk = false;
+        }
+        // The NEXT preview's glow box, at the preview's cell size (the NEXT
+        // gems are smaller than board cells, so the halo must be
+        // proportionally smaller — same SVG box mapping, smaller texture).
+        const float ncell = std::min(L.next.x1 - L.next.x0, L.next.y1 - L.next.y0)
+                            * 0.8f / 4.0f;
+        const float ncellPx = ncell * pxPerUnit;
+        const int gwnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgW));
+        const int ghnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgH));
+        SkImageInfo ninfo = SkImageInfo::MakeN32Premul(gwnTex, ghnTex,
+                                                       SkColorSpace::MakeSRGB());
+        sk_sp<SkSurface> nsurf = SkSurfaces::Raster(ninfo);
+        if (nsurf) {
+            SkCanvas* c = nsurf->getCanvas();
+            c->clear(SK_ColorTRANSPARENT);
+            c->scale((float)gwnTex / kGlowSpan, (float)ghnTex / kGlowSpan);
+            c->translate(kGlowMargin, kGlowMargin);
+            m_glowDom->render(c);
+            m_glowBoxImgNext = nsurf->makeImageSnapshot();
+        }
+        if (!m_glowBoxImgNext) {
+            fprintf(stderr, "[tetris] glow svg rasterization failed at %dx%d; "
+                            "the NEXT preview renders without the glow\n",
+                    gwnTex, ghnTex);
+            m_glowBoxImgNext = nullptr;
+        }
+    }
+    // The NEXT preview's glow box, rasterized at the preview's cell size: the
+    // NEXT cells are smaller than the board cells, so reusing the board-sized
+    // box would make the NEXT halo proportionally too big. Same mapping as
+    // above (the gem in the glow SVG matches the 220x219 brick art, centered).
+    m_glowBoxImgNext = nullptr;
+    if (m_glowOk) {
+        const float ncell = std::min(L.next.x1 - L.next.x0, L.next.y1 - L.next.y0)
+                            * 0.8f / 4.0f;
+        const float ncellPx = ncell * pxPerUnit;
+        const int gwnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgW));
+        const int ghnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgH));
+        SkImageInfo info = SkImageInfo::MakeN32Premul(gwnTex, ghnTex,
+                                                      SkColorSpace::MakeSRGB());
+        sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+        if (surf) {
+            SkCanvas* c = surf->getCanvas();
+            c->clear(SK_ColorTRANSPARENT);
+            c->scale((float)gwnTex / kGlowSpan, (float)ghnTex / kGlowSpan);
+            c->translate(kGlowMargin, kGlowMargin);
+            m_glowDom->render(c);
+            m_glowBoxImgNext = surf->makeImageSnapshot();
+        }
+        if (!m_glowBoxImgNext) {
+            fprintf(stderr, "[tetris] glow svg rasterization failed at %dx%d "
+                            "(next box); the NEXT preview renders without the glow\n",
+                    gwnTex, ghnTex);
+        }
+    }
+}
+
+// (Re)build one glow mask (see the declaration in renderer.h). The mask is
+// the ADDITIVE (kPlus) composite of the shape's glow boxes: overlapping
+// glows merge into a maximum color (yellow over yellow stays yellow, over
+// white becomes white) with the semi-transparent blur edges accumulating
+// gradually — the mask is white inside the shape, yellow-to-transparent at
+// its edges. Cached per cell-set: the falling piece moves one row per drop
+// step and the ghost with it, so the mask rebuilds only when the shape's
+// cells actually change (rotation / new piece / resize).
+void Renderer::updateGlowMask(GlowShape& g, const std::vector<std::pair<int, int>>& cells,
+                              float cw, float ch, float pxPerUnit, const SkImage* box) {
+    if (cells == g.cells && g.mask) return;  // unchanged shape: keep the cache
+    g.cells = cells;
+    g.mask = nullptr;
+    if (cells.empty() || !box) return;
+
+    // The cells' bounding box (grid coords, y down).
+    int bx0 = cells[0].first, bx1 = cells[0].first;
+    int by0 = cells[0].second, by1 = cells[0].second;
+    for (const auto& c : cells) {
+        bx0 = std::min(bx0, c.first);
+        bx1 = std::max(bx1, c.first);
+        by0 = std::min(by0, c.second);
+        by1 = std::max(by1, c.second);
+    }
+    const float boxW = (float)box->width();
+    const float boxH = (float)box->height();
+    const float cwPx = cw * pxPerUnit, chPx = ch * pxPerUnit;
+    // The mask canvas spans the union of the glow boxes: from the leftmost
+    // box's left edge to the rightmost box's right edge (same in y).
+    const int mw = std::max(1, (int)std::ceil((bx1 - bx0) * cwPx + boxW));
+    const int mh = std::max(1, (int)std::ceil((by1 - by0) * chPx + boxH));
+    SkImageInfo info = SkImageInfo::MakeN32Premul(mw, mh, SkColorSpace::MakeSRGB());
+    sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+    if (!surf) return;
+    SkCanvas* c = surf->getCanvas();
+    c->clear(SK_ColorTRANSPARENT);
+    // The mask's origin: the leftmost/topmost box's top-left corner. Each
+    // box is centered on its cell (cell size cw/ch, box size boxW/boxH).
+    const float offX = (bx0 + 0.5f) * cwPx - boxW * 0.5f;
+    const float offY = (by0 + 0.5f) * chPx - boxH * 0.5f;
+    const SkRect src = SkRect::MakeWH(boxW, boxH);
+    SkPaint paint;
+    paint.setBlendMode(SkBlendMode::kPlus);  // additive: the max-color merge
+    for (const auto& cell : cells) {
+        const float dx = (cell.first + 0.5f) * cwPx - offX - boxW * 0.5f;
+        const float dy = (cell.second + 0.5f) * chPx - offY - boxH * 0.5f;
+        c->drawImageRect(box, src, SkRect::MakeXYWH(dx, dy, boxW, boxH),
+                         SkSamplingOptions(SkFilterMode::kLinear), &paint,
+                         SkCanvas::kStrict_SrcRectConstraint);
+    }
+    g.mask = surf->makeImageSnapshot();
 }
 
 // Contain-fit: the image keeps its aspect and touches left+right or
