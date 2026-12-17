@@ -261,12 +261,23 @@ if(WIN32)
 endif()
 
 # Resources: the res/ folder is copied next to the executable — the game
-# loads res/field.png relative to the binary at startup.
-add_custom_command(TARGET tetris POST_BUILD
+# loads res/field.png relative to the binary at startup. The copy is a real
+# build step (not a POST_BUILD hook, which only runs when the executable
+# itself is relinked): it re-copies whenever a res/ file is newer than the
+# stamp, so editing a res file and running the build again refreshes the
+# deployed copy without forcing a code rebuild.
+file(GLOB_RECURSE TETRIS_RES_FILES CONFIGURE_DEPENDS
+    ${CMAKE_SOURCE_DIR}/res/*)
+add_custom_command(
+    OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/res-copied.stamp
     COMMAND ${CMAKE_COMMAND} -E copy_directory
             ${CMAKE_SOURCE_DIR}/res $<TARGET_FILE_DIR:tetris>/res
+    COMMAND ${CMAKE_COMMAND} -E touch ${CMAKE_CURRENT_BINARY_DIR}/res-copied.stamp
+    DEPENDS ${TETRIS_RES_FILES}
     COMMENT "[res] copying res/ next to the executable"
     VERBATIM)
+add_custom_target(tetris_res DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/res-copied.stamp)
+add_dependencies(tetris tetris_res)
 
 # Windows: ANGLE is linked statically into the Skia libs in SKIA_OUT_DIR
 # (the patched skia-world build bundles it into libskia.lib) — no DLLs to

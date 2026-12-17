@@ -190,6 +190,13 @@ std::mt19937& sparkleRng() {
     return rng;
 }
 
+// The glow layer's brightness multiplier on top of the flicker's alpha: the
+// single constant layer draws at 1.5x — half of the old three-layer stack's
+// summed brightness (three copies of the same flicker, additively blended).
+// drawQuad clamps alpha to [0,1], so the flicker's top saturates, exactly
+// like the stack's did.
+constexpr float kGlowBrightness = 1.5f;
+
 // The glow's per-frame opacity: a fire-like flicker — several INCOMMENSURATE
 // sine waves summed together (no common period), so the result is smooth but
 // never repeats, with the slow waves drifting the brightness and the fast
@@ -202,22 +209,6 @@ float glowFlicker(float t) {
                   + 0.060f * sinf(t * 19.30f + 4.10f)
                   + 0.045f * sinf(t * 29.70f + 2.60f);
     return std::clamp(f, 0.0f, 1.0f);
-}
-
-// The per-layer slide of the glow mask: each of the three additive layers
-// drifts on its own slow path — x = sin(t*fx + px), y = cos(t*fy + py) — with
-// PRIME frequency coefficients (2,3,5,7,11,13 rad/s: all incommensurate, so
-// the combined motion never repeats, and slow enough to look like real fire).
-// Returns the offset in world units, scaled by the layer's slide amplitude
-// (GlowShape::slide — 1/20 of a cell, i.e. the mask slides within an area
-// 1/10 of the cube's size).
-void glowSlide(int layer, float t, float amp, float& ox, float& oy) {
-    static constexpr float kFx[3] = { 2.0f,  5.0f, 11.0f};
-    static constexpr float kFy[3] = { 3.0f,  7.0f, 13.0f};
-    static constexpr float kPx[3] = { 0.7f,  2.3f, 3.7f};
-    static constexpr float kPy[3] = { 1.9f,  4.1f, 0.3f};
-    ox = sinf(t *2* kFx[layer] + kPx[layer]) * amp;
-    oy = cosf(t *2* kFy[layer] + kPy[layer]) * amp;
 }
 
 // The directory containing the executable, with a trailing path separator
@@ -474,36 +465,26 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     }
     // 5) The glow masks (the falling piece's and the NEXT preview's halo,
     //    composited from the glow boxes in buildScene): above the frames,
-    //    below the bricks. Each mask is drawn as a STACK OF THREE copies,
-    //    each sliding slowly on its own path (glowSlide — prime-frequency
-    //    sines, within 1/10 of a cube's size), additively blended (kPlus): the
-    //    premultiplied layers SUM per channel — where they overlap the colors
-    //    add and any channel over 255 clamps, so the overlap burns to white
-    //    while the outer fringe stays amber. The per-layer brightness is the
-    //    fire-like flicker (a sum of incommensurate sines) with a per-layer
-    //    phase offset, so the layers don't pulse in unison and the hotspots
-    //    wander like real fire. The glow disappears with the piece: the
-    //    locked cells carry frames, never glow; the ghost shadow carries a
-    //    frame, never glow. After the stack, the popping sparkles (the
-    //    flame's upgrade — see kSparklePeriod) draw additively in the same
-    //    pass, at the spots they spawned in.
+    //    below the bricks. Each mask is ONE constant layer — it never slides —
+    //    additively blended (kPlus), its brightness flickering like fire every
+    //    frame (glowFlicker — a sum of incommensurate sines, so the brightness
+    //    wanders smoothly and never repeats), scaled by kGlowBrightness (1.5x:
+    //    half of the old three-layer stack's summed brightness). The glow
+    //    disappears with the piece: the locked cells carry frames, never
+    //    glow; the ghost shadow carries a frame, never glow. After the glow,
+    //    the popping sparkles (the flame's upgrade — see kSparklePeriod) draw
+    //    additively in the same pass, at the spots they spawned in.
     if (m_glowOk && m_glowBoxImg) {
         const float t = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - m_glowStart).count();
-        static constexpr float kLayerPhase[3] = {0.0f, 1.7f, 3.9f};
         for (const GlowShape* g : { &m_glowPiece, &m_glowNext }) {
             if (!g->valid || !g->mask) continue;
-            for (int i = 0; i < 3; ++i) {
-                float ox, oy;
-                glowSlide(i, t, g->slide, ox, oy);
-                Quad q{g->rect.x0 + ox, g->rect.y0 + oy,
-                       g->rect.x1 + ox, g->rect.y1 + oy,
-                       0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1,
-                       glowFlicker(t + kLayerPhase[i])};
-                drawQuad(canvas, q, g->mask.get(), SkFilterMode::kLinear,
-                         SkCanvas::kStrict_SrcRectConstraint,
-                         SkBlendMode::kPlus);
-            }
+            Quad q{g->rect.x0, g->rect.y0, g->rect.x1, g->rect.y1,
+                   0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1,
+                   glowFlicker(t) * kGlowBrightness};
+            drawQuad(canvas, q, g->mask.get(), SkFilterMode::kLinear,
+                     SkCanvas::kStrict_SrcRectConstraint,
+                     SkBlendMode::kPlus);
             submitted = true;
         }
         // The sparkles: spawn due waves (one sparkle under EACH cube of each
@@ -826,7 +807,6 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             }
             if (!g.mask || cells.empty()) return;
             g.rect = RectF{x0 - infX, y0 - infY, x1 + infX, y1 + infY};
-            g.slide = cw * 0.05f;  // slide area = 1/10 of the cube's size
             g.natW = cw * kGlowSpan / kSvgW;  // one glow box (the sparkles' 100%)
             g.natH = ch * kGlowSpan / kSvgH;
             g.valid = true;
@@ -876,7 +856,6 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             const float y0 = nby + (3 - dy1) * ncell;
             const float y1 = nby + (4 - dy0) * ncell;
             m_glowNext.rect = RectF{x0 - infXN, y0 - infYN, x1 + infXN, y1 + infYN};
-            m_glowNext.slide = ncell * 0.05f;  // slide area = 1/10 of the cube
             m_glowNext.natW = ncell * kGlowSpan / kSvgW;  // one glow box
             m_glowNext.natH = ncell * kGlowSpan / kSvgH;
             // The per-cell world centers — the sparkles' emission points (one

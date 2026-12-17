@@ -301,9 +301,6 @@ private:
         sk_sp<SkImage> mask;
         RectF rect{};
         bool valid = false;
-        // Max displacement (world units) of the sliding mask layers: 1/20 of
-        // a cell, so each layer slides within an area 1/10 of the cube's size.
-        float slide = 0.0f;
         // The shape's natural mask size in world units (one glow box: cell x
         // kGlowSpan/kSvgW) — the 100% reference of the popping sparkles that
         // spawn from this shape's cubes.
