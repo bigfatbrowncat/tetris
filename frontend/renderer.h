@@ -78,6 +78,10 @@ struct Quad {
     // Alpha modulation of the quad's color (0..1, default 1 = opaque). Only
     // the glow-mask quads use it (the per-frame fire-like flicker).
     float a = 1.0f;
+    // In-place mirrors of the sampled texture (about the quad's center axes;
+    // the rect maps onto itself, so the image stays put). Only the sparkle
+    // quads use them (the sparklemasks' random horizontal/vertical flip).
+    bool flipX = false, flipY = false;
 };
 
 // A rectangle in field.png pixel coordinates (top-left origin, y down).
@@ -260,11 +264,14 @@ private:
     // color, src-over over the opaque clear). The quad's alpha (q.a) scales
     // the paint's alpha. constraint defaults to strict (never sample outside
     // src — required for glyph atlases — but it drops mipmaps); pass kFast
-    // for full-rect draws of a mipmapped image.
+    // for full-rect draws of a mipmapped image. blend defaults to src-over;
+    // pass kPlus for the glow stack, whose layers SUM (premultiplied src +
+    // dst, each channel clamped at 255 — overflow burns to white).
     void drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
                   SkSamplingOptions sampling,
                   SkCanvas::SrcRectConstraint constraint =
-                      SkCanvas::kStrict_SrcRectConstraint);
+                      SkCanvas::kStrict_SrcRectConstraint,
+                  SkBlendMode blend = SkBlendMode::kSrcOver);
     // The per-frame layout (board + HUD slots) in world space. The board is
     // the "glass" of field.png mapped through the artwork's contain-fit
     // screen rect into world; without the artwork, the old fixed layout.
@@ -294,7 +301,45 @@ private:
         sk_sp<SkImage> mask;
         RectF rect{};
         bool valid = false;
+        // Max displacement (world units) of the sliding mask layers: 1/20 of
+        // a cell, so each layer slides within an area 1/10 of the cube's size.
+        float slide = 0.0f;
+        // The shape's natural mask size in world units (one glow box: cell x
+        // kGlowSpan/kSvgW) — the 100% reference of the popping sparkles that
+        // spawn from this shape's cubes.
+        float natW = 0.0f, natH = 0.0f;
+        // The world-space centers (x, y) of the shape's cells — the popping
+        // sparkles' emission points (one spot per cube, set in buildScene).
+        std::vector<std::pair<float, float>> centers;
     };
+    // One popping sparkle (the flame effect's upgrade): a cached sparklemask
+    // (a Firebase_N + Sparkles_N pair of res/brick-glowing.svg) drawn
+    // additively under one cube of the shape it spawned from (the falling
+    // piece's or the NEXT preview's), riding along with that cube while the
+    // shape lives (its center is refreshed from the shape's per-cell centers
+    // every frame), scaling up exponentially (kSparkleScaleMax - B*exp(-A*t))
+    // while its opacity decays exponentially, for kSparkleLife seconds. Once
+    // the shape is gone (the piece locked) the sparkle keeps its last spot
+    // and finishes its life there.
+    struct Sparkle {
+        bool active = false;
+        int mask = 0;                     // sparklemask index (0..2)
+        int shape = 0;                    // 0: the falling piece, 1: NEXT
+        int cell = 0;                     // the shape's cell index (centers[])
+        float cx = 0.0f, cy = 0.0f;       // center, world units — follows the
+                                          // cell; kept at its last value once
+                                          // the shape is gone
+        float natW = 0.0f, natH = 0.0f;   // natural size, world units (100%)
+        bool flipX = false, flipY = false;  // random mirror
+        float birth = 0.0f;               // s on the glow timeline (m_glowStart)
+    };
+    // Spawn one wave of sparkles into the ring pool (m_sparkles, `pool`
+    // slots, cursor m_sparkleSpawned advanced per sparkle): one sparkle under
+    // EACH cube of each live glow shape (the falling piece's / the NEXT
+    // preview's per-cell centers), each with a random mask (0..2) and mirror,
+    // tagged with the shape and cell it rides. A wave with no live cube
+    // spawns nothing.
+    void spawnSparkleWave(float t, size_t pool);
     // (Re)build one glow mask (g) from the shape's cells (grid coords; the
     // rebuild key — when the cells are unchanged the cached mask is kept):
     // the union of the per-cell glow boxes (res/brick-glowing.svg, bigger
@@ -346,12 +391,12 @@ private:
     sk_sp<SkImage> m_frameImg;
     bool m_bricksOk = false;
     bool m_frameOk = false;
-    // The glow box (res/brick-glowing.svg, 240x240 viewBox — its gem matches
+    // The glow box (res/brick-glowing.svg, 300x300 viewBox — its gem matches
     // the 220x219 brick art, centered, with the blurred halo extending past
-    // it): parsed with the bricks, rasterized into m_glowBoxImg at the cell
-    // size (with a margin so the blur tails are not clipped), and composited
-    // into the per-shape glow masks. Optional: a missing glow SVG only drops
-    // the glow (the pieces render as before).
+    // it): only the "Firebase 0" layer of the file is rasterized (renderNode),
+    // into m_glowBoxImg at the cell size (with a margin so the blur tails are
+    // not clipped), and composited into the per-shape glow masks. Optional: a
+    // missing glow SVG only drops the glow (the pieces render as before).
     sk_sp<SkSVGDOM> m_glowDom;
     sk_sp<SkImage> m_glowBoxImg;
     // The same glow box rasterized at the NEXT preview's cell size (smaller
@@ -359,6 +404,28 @@ private:
     // the board's, so it gets its own box texture.
     sk_sp<SkImage> m_glowBoxImgNext;
     bool m_glowOk = false;
+    // The sparklemasks: each "Firebase N" + "Sparkles N" layer pair
+    // (N = 1..3) of res/brick-glowing.svg rasterized into ONE cached image
+    // (same box mapping as m_glowBoxImg; re-rasterized on resize). The
+    // pairs' content fills the box (centered), so a sparkle drawn centered on
+    // a cube's center pops under that cube as-is. The popping sparkle effect
+    // (below) draws them additively over the glow areas — the flame effect's
+    // upgrade. The NEXT preview draws the same textures scaled down, so one
+    // board-sized set serves both.
+    std::vector<sk_sp<SkImage>> m_sparkleImgs;
+    // The live sparkle instances: a ring pool of ceil(kSparkleLife /
+    // kSparklePeriod) waves (4 with the defaults) of up to kMaxSparklePoints
+    // sparkles each (32 slots with the defaults) — once the pool is full the
+    // newest wave replaces the oldest.
+    std::vector<Sparkle> m_sparkles;
+    // Total sparkles spawned so far — the ring cursor (m_sparkleSpawned %
+    // pool size), advanced per sparkle by spawnSparkleWave. NOT the pacing
+    // counter (that is m_sparkleWaves: one wave advances the cursor by up to
+    // kMaxSparklePoints).
+    uint32_t m_sparkleSpawned = 0;
+    // Waves spawned so far (the pacing counter: a wave is due whenever
+    // floor(elapsed / kSparklePeriod) exceeds it).
+    uint32_t m_sparkleWaves = 0;
     // The falling piece's and the NEXT preview's glow masks (updated in
     // buildScene, drawn in render() over the frames, under the gems).
     GlowShape m_glowPiece, m_glowNext;

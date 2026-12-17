@@ -27,6 +27,7 @@
 #include <core/SkData.h>
 #include <gpu/ganesh/SkImageGanesh.h>
 #include <modules/svg/include/SkSVGDOM.h>
+#include <modules/svg/include/SkSVGRenderContext.h>  // SkSVGPresentationContext
 
 #include <algorithm>
 #include <chrono>
@@ -37,6 +38,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <random>
 #include <string>
 #include <vector>
 
@@ -139,14 +141,54 @@ const char* const kGlowFile = "brick-glowing.svg";
 // rasterized textures map this box onto the board cell's pixel size.
 constexpr float kSvgW = 220.0f, kSvgH = 219.0f;
 
-// The glow SVG's viewBox is 240x240 (its gem matches the 220x219 brick art,
+// The glow SVG's viewBox is 300x300 (its gem matches the 220x219 brick art,
 // centered, with the blurred halo extending past it). The glow box texture
 // covers the viewBox expanded by kGlowMargin units on every side (kGlowSpan
-// = 240 + 2*kGlowMargin), so the blur tails are not clipped; per cell it is
+// = 300 + 2*kGlowMargin), so the blur tails are not clipped (the tails reach
+// ~2.6 sigma past the box edge, well under the margin); per cell it is
 // drawn cw*kGlowSpan/kSvgW x ch*kGlowSpan/kSvgH, centered on the cell.
-constexpr float kGlowView = 240.0f;
-constexpr float kGlowMargin = 10.0f;
+constexpr float kGlowView = 300.0f;
+constexpr float kGlowMargin = 15.0f;
 constexpr float kGlowSpan = kGlowView + 2.0f * kGlowMargin;
+
+// The popping sparklemask effect (the flame glow's upgrade): every
+// kSparklePeriod seconds a wave of sparkles pops up — one under EACH cube of
+// each live glow shape (the falling piece's and the NEXT preview's cubes),
+// each a random cached sparklemask (a "Firebase N" + "Sparkles N" pair of
+// res/brick-glowing.svg, N = 1..3), randomly mirrored, scaling up from
+// kSparkleScaleMin toward kSparkleScaleMax with the exponential
+// kSparkleScaleMax - B*exp(-A*t) (B = max - min, so it starts exactly at
+// kSparkleScaleMin and never quite reaches the max) while its opacity decays
+// as exp(-kSparkleFadeA*t), living for kSparkleLife seconds. Each sparkle
+// rides its cube: its center is refreshed from the shape's per-cell centers
+// every frame, so it moves with the piece (falls, slides, rotates) and
+// finishes its life in place once the shape is gone. The pool holds
+// ceil(kSparkleLife / kSparklePeriod) waves (4 with the defaults) of up to
+// kMaxSparklePoints sparkles each, so once it is full the newest wave
+// replaces the oldest.
+constexpr float kSparklePeriod   = 0.1f;   // s between waves
+constexpr float kSparkleLife     = 0.4f;   // s per sparkle
+constexpr float kSparkleScaleMin = 0.5f;   // spawn scale (fraction of natural)
+constexpr float kSparkleScaleMax = 1.2f;   // asymptotic scale
+constexpr float kSparkleScaleA   = 10.0f;  // 1/s — the scale's exp rate
+constexpr float kSparkleFadeA    = 7.5f;   // 1/s — the opacity's exp rate
+
+// The emission points of one wave: the falling piece's 4 cubes plus the NEXT
+// preview's 4 (the maximum — a shape's glow may be missing, then the wave is
+// smaller).
+constexpr size_t kMaxSparklePoints = 8;
+
+// The sparklemask layer pairs of res/brick-glowing.svg (top-level <g> nodes,
+// addressed by id; each pair is rasterized into one cached sparklemask).
+const char* const kSparkleFirebase[3] = {"Firebase_1", "Firebase_2", "Firebase_3"};
+const char* const kSparkleSparkles[3] = {"Sparkles_1", "Sparkles_2", "Sparkles_3"};
+
+// The sparkle effect's randomness (which mask pops under each cube, its
+// mirror).
+std::mt19937& sparkleRng() {
+    static std::mt19937 rng{std::random_device{}()};
+    return rng;
+}
 
 // The glow's per-frame opacity: a fire-like flicker — several INCOMMENSURATE
 // sine waves summed together (no common period), so the result is smooth but
@@ -160,6 +202,22 @@ float glowFlicker(float t) {
                   + 0.060f * sinf(t * 19.30f + 4.10f)
                   + 0.045f * sinf(t * 29.70f + 2.60f);
     return std::clamp(f, 0.0f, 1.0f);
+}
+
+// The per-layer slide of the glow mask: each of the three additive layers
+// drifts on its own slow path — x = sin(t*fx + px), y = cos(t*fy + py) — with
+// PRIME frequency coefficients (2,3,5,7,11,13 rad/s: all incommensurate, so
+// the combined motion never repeats, and slow enough to look like real fire).
+// Returns the offset in world units, scaled by the layer's slide amplitude
+// (GlowShape::slide — 1/20 of a cell, i.e. the mask slides within an area
+// 1/10 of the cube's size).
+void glowSlide(int layer, float t, float amp, float& ox, float& oy) {
+    static constexpr float kFx[3] = { 2.0f,  5.0f, 11.0f};
+    static constexpr float kFy[3] = { 3.0f,  7.0f, 13.0f};
+    static constexpr float kPx[3] = { 0.7f,  2.3f, 3.7f};
+    static constexpr float kPy[3] = { 1.9f,  4.1f, 0.3f};
+    ox = sinf(t *2* kFx[layer] + kPx[layer]) * amp;
+    oy = cosf(t *2* kFy[layer] + kPy[layer]) * amp;
 }
 
 // The directory containing the executable, with a trailing path separator
@@ -215,7 +273,7 @@ sk_sp<SkImage> decodePng(const std::string& path) {
 // resize (Renderer::rasterizeBricks). Returns nullptr on any failure. The
 // container size pins the DOM's viewport to its viewBox (the frame SVG
 // carries no width/height attributes; the bricks declare the same box in
-// absolute units, where the call is a no-op; the glow SVG declares the 240x240
+// absolute units, where the call is a no-op; the glow SVG declares the 300x300
 // box, passed in by the caller).
 sk_sp<SkSVGDOM> parseSvg(const std::string& path, float vw, float vh) {
     std::unique_ptr<SkFILEStream> stream = SkFILEStream::Make(path.c_str());
@@ -416,19 +474,84 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     }
     // 5) The glow masks (the falling piece's and the NEXT preview's halo,
     //    composited from the glow boxes in buildScene): above the frames,
-    //    below the bricks, with the fire-like flicker (a sum of incommensurate
-    //    sines — smooth but random-looking). The glow disappears with the
-    //    piece: the locked cells carry frames, never glow; the ghost shadow
-    //    carries a frame, never glow.
+    //    below the bricks. Each mask is drawn as a STACK OF THREE copies,
+    //    each sliding slowly on its own path (glowSlide — prime-frequency
+    //    sines, within 1/10 of a cube's size), additively blended (kPlus): the
+    //    premultiplied layers SUM per channel — where they overlap the colors
+    //    add and any channel over 255 clamps, so the overlap burns to white
+    //    while the outer fringe stays amber. The per-layer brightness is the
+    //    fire-like flicker (a sum of incommensurate sines) with a per-layer
+    //    phase offset, so the layers don't pulse in unison and the hotspots
+    //    wander like real fire. The glow disappears with the piece: the
+    //    locked cells carry frames, never glow; the ghost shadow carries a
+    //    frame, never glow. After the stack, the popping sparkles (the
+    //    flame's upgrade — see kSparklePeriod) draw additively in the same
+    //    pass, at the spots they spawned in.
     if (m_glowOk && m_glowBoxImg) {
         const float t = std::chrono::duration<float>(
             std::chrono::steady_clock::now() - m_glowStart).count();
-        const float flick = glowFlicker(t);
+        static constexpr float kLayerPhase[3] = {0.0f, 1.7f, 3.9f};
         for (const GlowShape* g : { &m_glowPiece, &m_glowNext }) {
             if (!g->valid || !g->mask) continue;
-            Quad q{g->rect.x0, g->rect.y0, g->rect.x1, g->rect.y1,
-                   0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1, flick};
-            drawQuad(canvas, q, g->mask.get(), SkFilterMode::kLinear);
+            for (int i = 0; i < 3; ++i) {
+                float ox, oy;
+                glowSlide(i, t, g->slide, ox, oy);
+                Quad q{g->rect.x0 + ox, g->rect.y0 + oy,
+                       g->rect.x1 + ox, g->rect.y1 + oy,
+                       0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1,
+                       glowFlicker(t + kLayerPhase[i])};
+                drawQuad(canvas, q, g->mask.get(), SkFilterMode::kLinear,
+                         SkCanvas::kStrict_SrcRectConstraint,
+                         SkBlendMode::kPlus);
+            }
+            submitted = true;
+        }
+        // The sparkles: spawn due waves (one sparkle under EACH cube of each
+        // live glow shape per wave; the ring pool holds
+        // ceil(life/period) waves of up to kMaxSparklePoints sparkles — once
+        // full the newest wave replaces the oldest), then draw the live ones:
+        // scale kSparkleScaleMax - B*exp(-A*age) (starting exactly at
+        // kSparkleScaleMin, asymptotically approaching kSparkleScaleMax),
+        // opacity exp(-fadeA*age) (~5% at the end of life with the defaults),
+        // each at its random mirror and riding its cube (the center is
+        // refreshed from the shape's centers every frame, so the sparkle moves
+        // with the piece).
+        const size_t pool = (size_t)std::ceil(kSparkleLife / kSparklePeriod)
+                            * kMaxSparklePoints;
+        if (m_sparkles.size() != pool) m_sparkles.assign(pool, Sparkle{});
+        // One wave per period — paced by the WAVE counter (m_sparkleWaves),
+        // not by m_sparkleSpawned (the ring cursor), which advances by up to
+        // kMaxSparklePoints per wave.
+        const uint32_t due = (uint32_t)(t / kSparklePeriod);
+        while (m_sparkleWaves < due) {
+            spawnSparkleWave(t, pool);
+            m_sparkleWaves++;
+        }
+        for (Sparkle& s : m_sparkles) {
+            if (!s.active) continue;
+            const float age = t - s.birth;
+            if (age < 0.0f || age >= kSparkleLife) continue;
+            if (s.mask < 0 || s.mask >= (int)m_sparkleImgs.size()) continue;
+            SkImage* tex = m_sparkleImgs[s.mask].get();
+            if (!tex) continue;
+            // Ride the cube: refresh the center from the shape's per-cell
+            // centers (buildScene keeps them current), so the sparkle moves
+            // with the piece (falls, slides, rotates). Once the shape is gone
+            // the last refreshed spot is kept — the sparkle finishes its life
+            // where the cube locked.
+            const GlowShape* g = (s.shape == 0) ? &m_glowPiece : &m_glowNext;
+            if (g->valid && s.cell < (int)g->centers.size()) {
+                s.cx = g->centers[s.cell].first;
+                s.cy = g->centers[s.cell].second;
+            }
+            const float scale = kSparkleScaleMax
+                - (kSparkleScaleMax - kSparkleScaleMin) * expf(-kSparkleScaleA * age);
+            const float hw = s.natW * scale * 0.5f, hh = s.natH * scale * 0.5f;
+            Quad q{s.cx - hw, s.cy - hh, s.cx + hw, s.cy + hh,
+                   0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, -1,
+                   expf(-kSparkleFadeA * age), s.flipX, s.flipY};
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear,
+                     SkCanvas::kStrict_SrcRectConstraint, SkBlendMode::kPlus);
             submitted = true;
         }
     }
@@ -685,19 +808,27 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
         }
         auto fillGlow = [&](GlowShape& g, const std::vector<std::pair<int, int>>& cells) {
             updateGlowMask(g, cells, cw, ch, pxPerUnit, m_glowBoxImg.get());
-            if (!g.mask || cells.empty()) return;
-            // The cells' world bbox (cellRect: grid y=0 is the top row).
-            float x0 = cellRect(cells[0].first, cells[0].second).x0;
-            float x1 = x0 + cw, y0 = cellRect(cells[0].first, cells[0].second).y0;
-            float y1 = y0 + ch;
-            for (const auto& c : cells) {
-                RectF r = cellRect(c.first, c.second);
-                x0 = std::min(x0, r.x0);
-                y0 = std::min(y0, r.y0);
-                x1 = std::max(x1, r.x1);
-                y1 = std::max(y1, r.y1);
+            // The per-cell world centers — the sparkles' emission points (one
+            // spot per cube; cellRect: grid y=0 is the top row) — and the
+            // cells' world bbox.
+            g.centers.clear();
+            float x0 = 0.0f, x1 = 0.0f, y0 = 0.0f, y1 = 0.0f;
+            for (size_t i = 0; i < cells.size(); i++) {
+                RectF r = cellRect(cells[i].first, cells[i].second);
+                g.centers.emplace_back((r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f);
+                if (i == 0) { x0 = r.x0; x1 = r.x1; y0 = r.y0; y1 = r.y1; }
+                else {
+                    x0 = std::min(x0, r.x0);
+                    y0 = std::min(y0, r.y0);
+                    x1 = std::max(x1, r.x1);
+                    y1 = std::max(y1, r.y1);
+                }
             }
+            if (!g.mask || cells.empty()) return;
             g.rect = RectF{x0 - infX, y0 - infY, x1 + infX, y1 + infY};
+            g.slide = cw * 0.05f;  // slide area = 1/10 of the cube's size
+            g.natW = cw * kGlowSpan / kSvgW;  // one glow box (the sparkles' 100%)
+            g.natH = ch * kGlowSpan / kSvgH;
             g.valid = true;
         };
         fillGlow(m_glowPiece, pieceCells);
@@ -745,6 +876,17 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             const float y0 = nby + (3 - dy1) * ncell;
             const float y1 = nby + (4 - dy0) * ncell;
             m_glowNext.rect = RectF{x0 - infXN, y0 - infYN, x1 + infXN, y1 + infYN};
+            m_glowNext.slide = ncell * 0.05f;  // slide area = 1/10 of the cube
+            m_glowNext.natW = ncell * kGlowSpan / kSvgW;  // one glow box
+            m_glowNext.natH = ncell * kGlowSpan / kSvgH;
+            // The per-cell world centers — the sparkles' emission points (one
+            // spot per preview cube; drawNext's mapping: dx right, dy down).
+            m_glowNext.centers.clear();
+            for (const auto& c : nextCells) {
+                m_glowNext.centers.emplace_back(
+                    nbx + (c.first + 0.5f) * ncell,
+                    nby + (3 - c.second + 0.5f) * ncell);
+            }
             m_glowNext.valid = true;
         }
     }
@@ -768,7 +910,8 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
 // image edge (correct, since the texture IS the image).
 void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
                         SkSamplingOptions sampling,
-                        SkCanvas::SrcRectConstraint constraint) {
+                        SkCanvas::SrcRectConstraint constraint,
+                        SkBlendMode blend) {
     if (tex == nullptr || q.x1 <= q.x0 || q.y1 <= q.y0) return;
     // The quad's texel rect (u,v in [0,1], v=0 is the texture's top) becomes
     // drawImageRect's source rect in pixel space; dst is the quad's rect in
@@ -785,12 +928,21 @@ void Renderer::drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
     const SkRect src = SkRect::MakeLTRB(q.u0 * tw, q.v0 * th, q.u1 * tw, q.v1 * th);
     const SkRect dst = SkRect::MakeLTRB(q.x0, q.y0, q.x1, q.y1);
     SkPaint paint;
+    paint.setBlendMode(blend);
     const int ai = (int)(std::clamp(q.a, 0.0f, 1.0f) * 255.0f);
     paint.setColor(SkColorSetARGB(ai,
                                   (int)(q.r * 255.0f), (int)(q.g * 255.0f),
                                   (int)(q.b * 255.0f)));
+    const float cx = (q.x0 + q.x1) * 0.5f;
     const float cy = (q.y0 + q.y1) * 0.5f;
     canvas->save();
+    // The in-place mirrors (the sparklemasks' random flip), about the quad's
+    // center axes and BEFORE the y-up correction below: the rect maps onto
+    // itself, so the image stays put — a y-mirror cancels the correction
+    // (leaving the image vertically flipped), an x-mirror flips it
+    // horizontally, both = a 180° turn.
+    if (q.flipX) canvas->concat(SkMatrix::MakeAll(-1, 0, 2 * cx, 0, 0, 1, 0, 0, 1));
+    if (q.flipY) canvas->concat(SkMatrix::MakeAll(1, 0, 0, 0, -1, 2 * cy, 0, 0, 1));
     canvas->concat(SkMatrix::MakeAll(1, 0, 0, 0, -1, 2 * cy, 0, 0, 1));
     canvas->drawImageRect(tex, src, dst, sampling, &paint, constraint);
     canvas->restore();
@@ -991,6 +1143,11 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
     m_glowNext.mask = nullptr;
     m_glowNext.valid = false;
     if (m_glowOk) {
+        // Only the "Firebase 0" layer of the file is the glow mask (the rest
+        // of the file are the sparkle effect's layers, below): renderNode
+        // draws it as if it were the root's only child — same user space and
+        // the same top-level <defs> filters as the full render.
+        SkSVGPresentationContext pctx;
         const int gwTex = std::max(1, (int)std::lround(texW * kGlowSpan / kSvgW));
         const int ghTex = std::max(1, (int)std::lround(texH * kGlowSpan / kSvgH));
         SkImageInfo info = SkImageInfo::MakeN32Premul(gwTex, ghTex,
@@ -1003,7 +1160,7 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             // texture (the translate puts SVG (0,0) at the margin).
             c->scale((float)gwTex / kGlowSpan, (float)ghTex / kGlowSpan);
             c->translate(kGlowMargin, kGlowMargin);
-            m_glowDom->render(c);
+            m_glowDom->renderNode(c, pctx, "Firebase_0");
             m_glowBoxImg = surf->makeImageSnapshot();
         }
         if (!m_glowBoxImg) {
@@ -1011,30 +1168,33 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
                             "the pieces render without the glow\n", gwTex, ghTex);
             m_glowOk = false;
         }
-        // The NEXT preview's glow box, at the preview's cell size (the NEXT
-        // gems are smaller than board cells, so the halo must be
-        // proportionally smaller — same SVG box mapping, smaller texture).
-        const float ncell = std::min(L.next.x1 - L.next.x0, L.next.y1 - L.next.y0)
-                            * 0.8f / 4.0f;
-        const float ncellPx = ncell * pxPerUnit;
-        const int gwnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgW));
-        const int ghnTex = std::max(1, (int)std::lround(ncellPx * kGlowSpan / kSvgH));
-        SkImageInfo ninfo = SkImageInfo::MakeN32Premul(gwnTex, ghnTex,
-                                                       SkColorSpace::MakeSRGB());
-        sk_sp<SkSurface> nsurf = SkSurfaces::Raster(ninfo);
-        if (nsurf) {
-            SkCanvas* c = nsurf->getCanvas();
+        // The sparklemasks: each "Firebase N" + "Sparkles N" pair (N = 1..3)
+        // rendered into ONE cached image — two renderNode calls on the same
+        // canvas (both layers share the 300x300 user space and the top-level
+        // <defs> filters), with the same box mapping as the glow box above.
+        // The pairs' content fills the box (measured: the alpha bbox spans
+        // ~78% of it, centered), so a sparkle drawn centered on a cube's
+        // center pops under that cube as-is. The NEXT preview draws these
+        // scaled down (drawQuad maps the texture onto the target rect), so
+        // one board-sized set serves both.
+        m_sparkleImgs.assign(3, nullptr);
+        for (int i = 0; i < 3; i++) {
+            SkImageInfo sinfo = SkImageInfo::MakeN32Premul(gwTex, ghTex,
+                                                           SkColorSpace::MakeSRGB());
+            sk_sp<SkSurface> ssurf = SkSurfaces::Raster(sinfo);
+            if (!ssurf) continue;
+            SkCanvas* c = ssurf->getCanvas();
             c->clear(SK_ColorTRANSPARENT);
-            c->scale((float)gwnTex / kGlowSpan, (float)ghnTex / kGlowSpan);
+            c->scale((float)gwTex / kGlowSpan, (float)ghTex / kGlowSpan);
             c->translate(kGlowMargin, kGlowMargin);
-            m_glowDom->render(c);
-            m_glowBoxImgNext = nsurf->makeImageSnapshot();
-        }
-        if (!m_glowBoxImgNext) {
-            fprintf(stderr, "[tetris] glow svg rasterization failed at %dx%d; "
-                            "the NEXT preview renders without the glow\n",
-                    gwnTex, ghnTex);
-            m_glowBoxImgNext = nullptr;
+            m_glowDom->renderNode(c, pctx, kSparkleFirebase[i]);
+            m_glowDom->renderNode(c, pctx, kSparkleSparkles[i]);
+            m_sparkleImgs[i] = ssurf->makeImageSnapshot();
+            if (!m_sparkleImgs[i]) {
+                fprintf(stderr, "[tetris] sparklemask %d rasterization failed "
+                                "at %dx%d; the sparkles will not pop\n",
+                        i + 1, gwTex, ghTex);
+            }
         }
     }
     // The NEXT preview's glow box, rasterized at the preview's cell size: the
@@ -1043,6 +1203,7 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
     // above (the gem in the glow SVG matches the 220x219 brick art, centered).
     m_glowBoxImgNext = nullptr;
     if (m_glowOk) {
+        SkSVGPresentationContext pctx;
         const float ncell = std::min(L.next.x1 - L.next.x0, L.next.y1 - L.next.y0)
                             * 0.8f / 4.0f;
         const float ncellPx = ncell * pxPerUnit;
@@ -1056,7 +1217,7 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             c->clear(SK_ColorTRANSPARENT);
             c->scale((float)gwnTex / kGlowSpan, (float)ghnTex / kGlowSpan);
             c->translate(kGlowMargin, kGlowMargin);
-            m_glowDom->render(c);
+            m_glowDom->renderNode(c, pctx, "Firebase_0");
             m_glowBoxImgNext = surf->makeImageSnapshot();
         }
         if (!m_glowBoxImgNext) {
@@ -1118,6 +1279,51 @@ void Renderer::updateGlowMask(GlowShape& g, const std::vector<std::pair<int, int
                          SkCanvas::kStrict_SrcRectConstraint);
     }
     g.mask = surf->makeImageSnapshot();
+}
+
+// Spawn one wave of sparkles (see the declaration): one under EACH cube of
+// each live glow shape, written into the ring pool starting at the cursor
+// (m_sparkleSpawned, advanced per sparkle — so a full pool's oldest wave is
+// replaced by the newest one). The mask (0..2) and the mirror are random per
+// sparkle. The wave pops at the cube's center — under it (the glow pass draws
+// below the gems), like fire rising from the cube itself — and is tagged with
+// the shape (0: piece, 1: NEXT) and cell index it rides, so the draw pass can
+// move it along with the cube. A wave with no live cube spawns nothing (the
+// caller's wave counter still advances).
+void Renderer::spawnSparkleWave(float t, size_t pool) {
+    if (m_sparkleImgs.empty()) return;
+    // The emission points: one per cube of each valid glow shape (the
+    // piece's first, then the preview's) — each tagged with the shape (0/1)
+    // and the cell index, so the sparkle can ride that cube afterwards.
+    const GlowShape* shapes[2] = {
+        (m_glowPiece.valid && !m_glowPiece.centers.empty()) ? &m_glowPiece : nullptr,
+        (m_glowNext.valid && !m_glowNext.centers.empty()) ? &m_glowNext : nullptr,
+    };
+    struct Pt { const GlowShape* g; int shape; int cell; };
+    std::vector<Pt> pts;
+    for (int si = 0; si < 2; si++) {
+        const GlowShape* g = shapes[si];
+        if (!g) continue;
+        for (int ci = 0; ci < (int)g->centers.size(); ci++)
+            pts.push_back({g, si, ci});
+    }
+    std::mt19937& rng = sparkleRng();
+    for (const Pt& p : pts) {
+        Sparkle& s = m_sparkles[m_sparkleSpawned % pool];
+        s = Sparkle{};
+        s.active = true;
+        s.mask = (int)(rng() % m_sparkleImgs.size());
+        s.shape = p.shape;
+        s.cell = p.cell;
+        s.flipX = (rng() & 1u) != 0u;
+        s.flipY = (rng() & 1u) != 0u;
+        s.cx = p.g->centers[p.cell].first;
+        s.cy = p.g->centers[p.cell].second;
+        s.natW = p.g->natW;
+        s.natH = p.g->natH;
+        s.birth = t;
+        m_sparkleSpawned++;
+    }
 }
 
 // Contain-fit: the image keeps its aspect and touches left+right or
