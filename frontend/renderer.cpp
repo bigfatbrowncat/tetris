@@ -14,6 +14,7 @@
 #include "font.h"
 
 #include <SkCanvas.h>
+#include <SkColorFilter.h>  // SkColorFilters::Matrix (the digit brightness boost)
 #include <SkColorSpace.h>
 #include <SkImage.h>
 #include <SkImageInfo.h>
@@ -37,8 +38,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -136,6 +139,24 @@ const char* const kFrameFile = "brick-frame.svg";
 // bricks, over the frames. The ghost shadow does not glow (only its golden
 // frame). Optional (missing file -> no glow).
 const char* const kGlowFile = "brick-glowing.svg";
+
+// The golden digit font (res/digits.svg): the beveled golden digits of the
+// HUD values (SCORE / LEVEL / LINES), matching the artwork's panels. A font
+// file: every digit is a full-artboard layer (id "_0".."_9", data-name
+// "0".."9") holding a "Golden" object — the beveled golden digit — and (in
+// the source file) a reference-only "Contour" object that is NEVER rendered;
+// only each layer's Golden group is rasterized (its id is resolved from the
+// file text at load, the exporter suffixing duplicates as Golden-2, ...).
+// The digit textures get a brightness boost (kDigitBrightness) baked in at
+// rasterization so the values glow like the concept art (the bevel
+// highlights burn out to white-hot), and the drawn height follows the digit
+// count: kDigitHFrac of the slot's height, width-capped by kDigitWFrac so
+// long values shrink instead of overflowing the plate.
+const char* const kDigitsFile = "digits.svg";
+constexpr float kDigitsW = 342.909f, kDigitsH = 530.688f;  // the shared artboard
+constexpr float kDigitBrightness = 1.55f;
+constexpr float kDigitHFrac = 0.70f;
+constexpr float kDigitWFrac = 0.95f;
 
 // The shared SVG viewBox of the brick and frame art (user units). The
 // rasterized textures map this box onto the board cell's pixel size.
@@ -353,6 +374,7 @@ bool Renderer::init(const UiWindow* win) {
 
     loadFieldImage();
     loadBricks();
+    loadDigits();
     ok = true;
     return true;
 }
@@ -391,6 +413,7 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     m_nextQuads.clear();
     m_ghostQuads.clear();
     m_pieceQuads.clear();
+    m_digitQuads.clear();
     // Per-side inflation for the solid/brick quads (world units). The scene
     // spans min(pw,ph) pixels over 26 world units (the world CTM below), so
     // kSolidGrowPx of screen space is kSolidGrowPx/scale world units.
@@ -565,6 +588,18 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
         }
         submitted = true;
     }
+    // 9) The golden HUD digits (res/digits.svg's Golden layers — the values
+    //    of SCORE / LEVEL / LINES; drawValue falls back to the font atlas's
+    //    dot-matrix digits when the file is missing, so the two never mix).
+    if (m_digitsOk && !m_digitQuads.empty()) {
+        for (const Quad& q : m_digitQuads) {
+            SkImage* tex = (q.tex >= 0 && q.tex < (int)m_digitImgs.size())
+                               ? m_digitImgs[q.tex].get() : nullptr;
+            if (!tex) continue;
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
+        }
+        submitted = true;
+    }
     canvas->restore();
     return submitted;
 }
@@ -621,6 +656,10 @@ void Renderer::platformRequestScreenShot(const char* path) {
         fprintf(stderr, "[tetris] screenshot: readPixels failed\n");
         return;
     }
+    // The readback arrives with R and B swapped relative to the rendered
+    // frame on this platform: swapping them back here is what makes the
+    // saved BMP match what the window shows.
+    for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
     // kBGRA_8888 and kN32 are both B,G,R,A bytes on little-endian.
     const bool bgra = info.colorType() == kBGRA_8888_SkColorType ||
                       info.colorType() == kN32_SkColorType;
@@ -687,6 +726,29 @@ void Renderer::drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
 }
 
 void Renderer::drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits) {
+    if (m_digitsOk) {
+        // The golden digit font: one full-artboard quad per digit (tabular
+        // advance — every digit layer shares the artboard, so the spacing and
+        // the baseline come from the font itself). The height follows the
+        // digit count (kDigitHFrac of the slot, width-capped by kDigitWFrac
+        // for long values), centered in the slot; the brightness boost is
+        // baked into the textures.
+        const std::string text = std::to_string(value);
+        const float aspect = kDigitsW / kDigitsH;
+        const float sw = slot.x1 - slot.x0, sh = slot.y1 - slot.y0;
+        const float ah = std::min(sh * kDigitHFrac,
+                                  sw * kDigitWFrac / ((float)text.size() * aspect));
+        const float aw = ah * aspect;
+        const float x0 = (slot.x0 + slot.x1) * 0.5f - (float)text.size() * aw * 0.5f;
+        const float cy = (slot.y0 + slot.y1) * 0.5f;
+        for (size_t i = 0; i < text.size(); i++) {
+            addQuad(m_digitQuads, x0 + (float)i * aw, cy - ah * 0.5f,
+                    x0 + (float)(i + 1) * aw, cy + ah * 0.5f,
+                    UVRect{0.0f, 0.0f, 1.0f, 1.0f}, 1.0f, 1.0f, 1.0f);
+            m_digitQuads.back().tex = text[i] - '0';
+        }
+        return;
+    }
     const std::string text = std::to_string(value);
     const float sw = slot.x1 - slot.x0, sh = slot.y1 - slot.y0;
     // Cell: half the panel's height, but never wider than the panel for the
@@ -1057,6 +1119,67 @@ void Renderer::loadBricks() {
             m_frameOk ? "ok" : "frame missing");
 }
 
+// Parse res/digits.svg (the golden digit font) and resolve, for every digit,
+// the id of its "Golden" group — the beveled golden digit that gets
+// rasterized (the reference-only "Contour" object is never rendered). The
+// layers are <g id="_N" data-name="N">; the Golden group inside carries a
+// duplicate-suffixed id (Golden, Golden-2, ...), so the ids are read back
+// from the file text instead of guessed. A missing file or any digit without
+// a Golden group is non-fatal: the values fall back to the dot-matrix font.
+void Renderer::loadDigits() {
+    const std::string candidates[] = {
+        exeDir() + std::string("res/") + kDigitsFile,
+        std::string("res/") + kDigitsFile,
+    };
+    std::string path;
+    for (const std::string& c : candidates) {
+        m_digitsDom = parseSvg(c, kDigitsW, kDigitsH);
+        if (m_digitsDom) { path = c; break; }
+    }
+    if (!m_digitsDom) {
+        fprintf(stderr, "[tetris] digits svg %s not found (looked next to the executable "
+                        "and in the working directory); the values use the dot-matrix font\n",
+                kDigitsFile);
+        return;
+    }
+    std::ifstream f(path);
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    const std::string src = ss.str();
+
+    m_digitGoldenIds.assign(10, std::string());
+    for (int d = 0; d < 10; d++) {
+        // The digit's layer start; the segment ends at the next layer (the
+        // file lists them 9..0, so that is digit d-1; after _0 no layer
+        // follows) so a digit without a Golden group cannot pick up the
+        // next digit's.
+        const std::string layer =
+            "<g id=\"_" + std::to_string(d) + "\" data-name=\"" + std::to_string(d) + "\">";
+        const size_t p = src.find(layer);
+        if (p == std::string::npos) continue;
+        size_t end = std::string::npos;
+        if (d > 0) {
+            end = src.find("<g id=\"_" + std::to_string(d - 1) + "\"", p);
+        }
+        if (end == std::string::npos) end = src.size();
+        // The layer's Golden group: the first id="Golden... in the segment
+        // (the exporter keeps the first as id="Golden" — WITHOUT a data-name
+        // — and suffixes the duplicates as Golden-2, ... which carry one).
+        const size_t g = src.find("id=\"Golden", p);
+        if (g == std::string::npos || g >= end) continue;
+        const size_t q1 = src.find('"', g + 4);
+        if (q1 == std::string::npos) continue;
+        m_digitGoldenIds[d] = src.substr(g + 4, q1 - g - 4);
+    }
+    bool all = true;
+    for (int d = 0; d < 10; d++) all = all && !m_digitGoldenIds[d].empty();
+    m_digitsOk = all;
+    if (!all) {
+        fprintf(stderr, "[tetris] digits svg %s: a digit layer without a \"Golden\" group "
+                        "was not found; the values use the dot-matrix font\n", kDigitsFile);
+    }
+}
+
 // Rasterize the parsed SVG DOMs into textures at the board cell's current
 // pixel size (the cell's world size under the world CTM: min(pw,ph)/26 px
 // per world unit). Re-run on every window size change; the raster SkImages
@@ -1064,7 +1187,7 @@ void Renderer::loadBricks() {
 // stays a plain textured draw. A rasterization failure degrades to the
 // solid-color fallback (bricks) / no frames.
 void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
-    if (!m_bricksOk && !m_frameOk && !m_glowOk) return;
+    if (!m_bricksOk && !m_frameOk && !m_glowOk && !m_digitsOk) return;
 
     // The cell's pixel size at this window size.
     const Layout L = computeLayout(pw, ph);
@@ -1108,6 +1231,63 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
                             "the bricks render without frames\n", texW, texH);
             m_frameOk = false;
         }
+    }
+    // The golden digits: one texture per digit (its Golden group, the full
+    // shared artboard mapped onto the texture), at the largest size any HUD
+    // value can draw — the tallest slot's kDigitHFrac (the score's; the
+    // width cap of a single digit never binds) — with the brightness boost
+    // (kDigitBrightness) baked in through a color-filter matrix (the bevel
+    // highlights burn out to white-hot, like the concept art). Smaller
+    // values downscale these with linear filtering.
+    if (m_digitsOk) {
+        const float aspect = kDigitsW / kDigitsH;
+        float hPx = 0.0f;
+        for (const RectF* slot : { &L.score, &L.level, &L.lines }) {
+            const float sh = (slot->y1 - slot->y0) * kDigitHFrac;
+            const float swCap = (slot->x1 - slot->x0) * kDigitWFrac / aspect;
+            hPx = std::max(hPx, std::min(sh, swCap) * pxPerUnit);
+        }
+        const int digW = std::max(1, (int)std::lround(hPx * aspect));
+        const int digH = std::max(1, (int)std::lround(hPx));
+        m_digitImgs.assign(10, nullptr);
+        // The brightness boost as a color-filter matrix. The float[20] array
+        // is COLUMN-major in Skia's raster pipeline (matrix_4x5: the output
+        // rows are m[0..4], m[5..9], m[10..14], m[15..19], i.e. the R/G/B/A
+        // diagonal sits at m[0], m[6], m[12] and the alpha pass-through at
+        // m[18]) — a row-major layout here feeds red into alpha.
+        float m[20] = { kDigitBrightness, 0.0f, 0.0f, 0.0f, 0.0f,
+                        0.0f, kDigitBrightness, 0.0f, 0.0f, 0.0f,
+                        0.0f, 0.0f, kDigitBrightness, 0.0f, 0.0f,
+                        0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
+        SkPaint brightPaint;
+        brightPaint.setColorFilter(SkColorFilters::Matrix(m));
+        SkSVGPresentationContext pctx;
+        for (int d = 0; d < 10; d++) {
+            SkImageInfo info = SkImageInfo::MakeN32Premul(digW, digH,
+                                                          SkColorSpace::MakeSRGB());
+            sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+            if (!surf) continue;
+            SkCanvas* c = surf->getCanvas();
+            c->clear(SK_ColorTRANSPARENT);
+            c->scale((float)digW / kDigitsW, (float)digH / kDigitsH);
+            m_digitsDom->renderNode(c, pctx, m_digitGoldenIds[d].c_str());
+            sk_sp<SkImage> img = surf->makeImageSnapshot();
+            if (!img) continue;
+            sk_sp<SkSurface> bright = SkSurfaces::Raster(info);
+            if (!bright) continue;
+            bright->getCanvas()->drawImage(img.get(), 0, 0, SkSamplingOptions(),
+                                           &brightPaint);
+            m_digitImgs[d] = bright->makeImageSnapshot();
+        }
+        for (int d = 0; d < 10 && m_digitsOk; d++) {
+            if (!m_digitImgs[d]) {
+                fprintf(stderr, "[tetris] digit %d rasterization failed at %dx%d; "
+                                "the values use the dot-matrix font\n",
+                        d, digW, digH);
+                m_digitsOk = false;
+            }
+        }
+
     }
     // The glow box: the same density as the brick art (the glow SVG's gem
     // matches the 220x219 brick box, centered), over the kGlowSpan-wide box

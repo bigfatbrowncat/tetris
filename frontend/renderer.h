@@ -245,7 +245,9 @@ private:
     // SVGs are missing).
     void drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
                   float cell, float grow = 0.0f);
-    // Append a numeric value in gold, centered in its panel slot.
+    // Append a numeric value centered in its panel slot: the golden digits
+    // of res/digits.svg (into m_digitQuads), falling back to the dot-matrix
+    // font (into v) when the font file is missing.
     void drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits);
     void drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
                      const std::string& sub, float grow = 0.0f);
@@ -284,6 +286,12 @@ private:
     // pieces render as solid-color quads instead; a missing frame SVG only
     // drops the frames (the ghost falls back to the dimmed gem).
     void loadBricks();
+    // Parse res/digits.svg (the golden digit font) and resolve, per digit,
+    // the id of its "Golden" group (the beveled golden digit; the
+    // reference-only "Contour" object is never rendered). Non-fatal: a
+    // missing file or a digit without a Golden group falls the values back
+    // to the dot-matrix font (m_digitsOk).
+    void loadDigits();
     // Rasterize the parsed SVG DOMs into textures at the current board-cell
     // pixel size (re-run on every window size change, so the gems stay sharp
     // at any size); the raster SkImages are cached and uploaded to the GPU
@@ -388,6 +396,19 @@ private:
     sk_sp<SkImage> m_frameImg;
     bool m_bricksOk = false;
     bool m_frameOk = false;
+    // The golden digit font (res/digits.svg): every digit is a full-artboard
+    // layer whose "Golden" group is the beveled golden digit (the
+    // reference-only "Contour" object is never rendered). loadDigits parses
+    // the DOM and resolves each digit's Golden group id from the file text;
+    // rasterizeBricks rasterizes the groups (full artboard mapping, the
+    // kDigitBrightness boost baked in) into m_digitImgs at the largest HUD
+    // value size, re-run on every resize. drawValue draws the values from
+    // these (m_digitQuads); a missing file falls back to the dot-matrix font.
+    sk_sp<SkSVGDOM> m_digitsDom;
+    std::vector<std::string> m_digitGoldenIds;  // per digit 0..9
+    std::vector<sk_sp<SkImage>> m_digitImgs;
+    bool m_digitsOk = false;
+    std::vector<Quad> m_digitQuads;
     // The glow box (res/brick-glowing.svg, 300x300 viewBox — its gem matches
     // the 220x219 brick art, centered, with the blurred halo extending past
     // it): only the "Firebase 0" layer of the file is rasterized (renderNode),
