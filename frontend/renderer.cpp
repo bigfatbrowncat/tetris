@@ -14,7 +14,6 @@
 #include "font.h"
 
 #include <SkCanvas.h>
-#include <SkColorFilter.h>  // SkColorFilters::Matrix (the digit brightness boost)
 #include <SkColorSpace.h>
 #include <SkImage.h>
 #include <SkImageInfo.h>
@@ -113,9 +112,13 @@ const float WORLD_X0 = 0.0f, WORLD_Y0 = 0.0f, WORLD_X1 = 26.0f, WORLD_Y1 = 26.0f
 // measured in the image (full-res pixel analysis).
 constexpr uint32_t FIELD_W = 3300, FIELD_H = 3000;
 const ImageRect kGlass     {1052,  282,  2305,  2634};  // dark-brick background
-const ImageRect kScoreSlot {2545,  775,  3205,  975};   // SCORE value area
-const ImageRect kLevelSlot {2560,  1240, 3190,  1400};  // LEVEL value area
-const ImageRect kLinesSlot {2575,  1670, 3180,  1780};  // LINES value area
+// The HUD value areas, measured from the artwork: horizontally centered on
+// the panel's topaz stones (center x 2835), vertically the space the value
+// digits sit in — from the label's bottom (the SCORE plate: its divider
+// line) to the top of the topaz ornament below the plate.
+const ImageRect kScoreSlot {2505,  740,  3165,  947};   // SCORE value area
+const ImageRect kLevelSlot {2505,  1214, 3165, 1384};  // LEVEL value area
+const ImageRect kLinesSlot {2505,  1611, 3165, 1774};  // LINES value area
 const ImageRect kNextSlot  {2590,  2140, 3155,  2495};  // NEXT preview area
 
 // The seven brick SVGs (res/brick-<color>.svg), indexed by piece id (the
@@ -142,20 +145,43 @@ const char* const kGlowFile = "brick-glowing.svg";
 
 // The golden digit font (res/digits.svg): the beveled golden digits of the
 // HUD values (SCORE / LEVEL / LINES), matching the artwork's panels. A font
-// file: every digit is a full-artboard layer (id "_0".."_9", data-name
-// "0".."9") holding a "Golden" object — the beveled golden digit — and (in
-// the source file) a reference-only "Contour" object that is NEVER rendered;
-// only each layer's Golden group is rasterized (its id is resolved from the
-// file text at load, the exporter suffixing duplicates as Golden-2, ...).
-// The digit textures get a brightness boost (kDigitBrightness) baked in at
-// rasterization so the values glow like the concept art (the bevel
-// highlights burn out to white-hot), and the drawn height follows the digit
-// count: kDigitHFrac of the slot's height, width-capped by kDigitWFrac so
-// long values shrink instead of overflowing the plate.
+// file: every digit is a full-artboard top-level layer (id "_0".."_9",
+// data-name "0".."9") holding the ENTIRE digit (drop shadow, top shade and
+// the screen-blended golden bevel); each layer is rasterized whole (its id
+// is resolved from the file text at load). The digit textures get a
+// tonemapping baked in at rasterization — a per-channel tone curve
+// (kDigitToneR/G/B) — so the values sit in the artwork's gold, the same hue
+// as the painted labels, and the digit height derives from the LEVEL value
+// area: SCORE and LINES draw at kDigitBigFrac x kDigitHFrac of it, LEVEL at
+// kDigitHFrac (the texture is rasterized at the larger size; LEVEL draws it
+// scaled down; drawValue's kDigitWFrac width cap only shrinks pathological
+// long values).
 const char* const kDigitsFile = "digits.svg";
-constexpr float kDigitsW = 342.909f, kDigitsH = 530.688f;  // the shared artboard
-constexpr float kDigitBrightness = 1.55f;
-constexpr float kDigitHFrac = 0.70f;
+constexpr float kDigitsW = 360.149f, kDigitsH = 530.688f;  // the shared artboard
+// The tonemap: a per-channel piecewise-linear tone curve (input -> output,
+// 0..1, monotonic), baked pixel-wise at rasterization. A color-filter matrix
+// can only do a per-channel affine, which cannot crush the shadows and keep
+// the body on the labels' gold at once. The art carries its own white-hot
+// highlight layer (the digits' "Highlight" sublayer); the curve maps that
+// layer's near-white tones through unchanged (the last knots reach 1.0),
+// shifts the golden body (p50: 185,135,20) onto a saturated orange-gold
+// (~255,173,0 — red enough to read beside the painted labels instead of
+// lemon), and crushes the shadow end for contrast.
+constexpr float kDigitToneR[][2] = { {0.000f, 0.000f}, {0.180f, 0.100f},
+                                     {0.450f, 0.520f}, {0.650f, 0.950f},
+                                     {0.725f, 1.000f}, {1.000f, 1.000f} };
+constexpr float kDigitToneG[][2] = { {0.000f, 0.000f}, {0.120f, 0.050f},
+                                     {0.300f, 0.300f}, {0.529f, 0.680f},
+                                     {0.750f, 0.840f}, {0.940f, 1.000f} };
+constexpr float kDigitToneB[][2] = { {0.000f, 0.000f}, {0.040f, 0.000f},
+                                     {0.078f, 0.000f}, {0.300f, 0.260f},
+                                     {0.600f, 0.480f}, {0.870f, 1.000f} };
+constexpr int kDigitToneN = 6;  // knots per channel table
+constexpr float kDigitHFrac = 0.66f;
+// SCORE and LINES draw their digits 10% larger than the LEVEL size.
+constexpr float kDigitBigFrac = 1.10f;
+// SCORE and LINES sit 1/20 of a digit height lower in their slot.
+constexpr float kDigitDropFrac = 0.05f;
 constexpr float kDigitWFrac = 0.95f;
 
 // The shared SVG viewBox of the brick and frame art (user units). The
@@ -588,7 +614,7 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
         }
         submitted = true;
     }
-    // 9) The golden HUD digits (res/digits.svg's Golden layers — the values
+    // 9) The golden HUD digits (res/digits.svg's digit layers — the values
     //    of SCORE / LEVEL / LINES; drawValue falls back to the font atlas's
     //    dot-matrix digits when the file is missing, so the two never mix).
     if (m_digitsOk && !m_digitQuads.empty()) {
@@ -725,22 +751,27 @@ void Renderer::drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
     }
 }
 
-void Renderer::drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits) {
+void Renderer::drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits,
+                         float fixedH, float dropFrac) {
     if (m_digitsOk) {
         // The golden digit font: one full-artboard quad per digit (tabular
         // advance — every digit layer shares the artboard, so the spacing and
-        // the baseline come from the font itself). The height follows the
-        // digit count (kDigitHFrac of the slot, width-capped by kDigitWFrac
-        // for long values), centered in the slot; the brightness boost is
-        // baked into the textures.
+        // the baseline come from the font itself). The height is fixedH,
+        // passed by buildScene (the LEVEL slot's size, x kDigitBigFrac for
+        // SCORE/LINES), width-capped by kDigitWFrac so a pathological long
+        // value shrinks instead of overflowing the plate. The value is
+        // centered on its slot — the artwork's painted value area — so it
+        // stays aligned with the background at any window size; dropFrac then
+        // nudges it down (screen-down = -y) by that fraction of the drawn
+        // digit height. The brightness boost is baked into the textures.
         const std::string text = std::to_string(value);
         const float aspect = kDigitsW / kDigitsH;
-        const float sw = slot.x1 - slot.x0, sh = slot.y1 - slot.y0;
-        const float ah = std::min(sh * kDigitHFrac,
+        const float sw = slot.x1 - slot.x0;
+        const float ah = std::min(fixedH,
                                   sw * kDigitWFrac / ((float)text.size() * aspect));
         const float aw = ah * aspect;
         const float x0 = (slot.x0 + slot.x1) * 0.5f - (float)text.size() * aw * 0.5f;
-        const float cy = (slot.y0 + slot.y1) * 0.5f;
+        const float cy = (slot.y0 + slot.y1) * 0.5f - ah * dropFrac;
         for (size_t i = 0; i < text.size(); i++) {
             addQuad(m_digitQuads, x0 + (float)i * aw, cy - ah * 0.5f,
                     x0 + (float)(i + 1) * aw, cy + ah * 0.5f,
@@ -756,7 +787,7 @@ void Renderer::drawValue(std::vector<Quad>& v, const RectF& slot, int value, int
     const float cell = std::min(sh * 0.5f, sw * 0.9f / (float)maxDigits);
     const float w = (float)text.size() * cell;
     drawText(v, (slot.x0 + slot.x1) * 0.5f - w * 0.5f,
-             (slot.y0 + slot.y1) * 0.5f - cell * 0.5f, text, kValue, cell);
+             (slot.y0 + slot.y1) * 0.5f - cell * (0.5f + dropFrac), text, kValue, cell);
 }
 
 void Renderer::drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
@@ -876,11 +907,15 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
         fillGlow(m_glowPiece, pieceCells);
     }
 
-    // HUD values: gold text centered in the artwork's right-side panels
-    // (the labels are part of the artwork itself).
-    drawValue(m_quads, L.score, s.score, 9);
-    drawValue(m_quads, L.level, s.level, 3);
-    drawValue(m_quads, L.lines, s.lines, 4);
+    // HUD values: gold digits in the artwork's right-side panels (the labels
+    // are part of the artwork itself). SCORE and LINES draw their digits at
+    // kDigitBigFrac x the LEVEL slot's kDigitHFrac height, LEVEL at kDigitHFrac
+    // — centered on their slot, the artwork's painted value area, SCORE and
+    // LINES dropped by kDigitDropFrac of the digit height (inside drawValue).
+    const float digH = (L.level.y1 - L.level.y0) * kDigitHFrac;
+    drawValue(m_quads, L.score, s.score, 9, digH * kDigitBigFrac, kDigitDropFrac);
+    drawValue(m_quads, L.level, s.level, 3, digH);
+    drawValue(m_quads, L.lines, s.lines, 4, digH * kDigitBigFrac, kDigitDropFrac);
 
     // NEXT preview: a 4x4 box of gems centered in the NEXT panel.
     const float nextW = L.next.x1 - L.next.x0, nextH = L.next.y1 - L.next.y0;
@@ -1120,12 +1155,11 @@ void Renderer::loadBricks() {
 }
 
 // Parse res/digits.svg (the golden digit font) and resolve, for every digit,
-// the id of its "Golden" group — the beveled golden digit that gets
-// rasterized (the reference-only "Contour" object is never rendered). The
-// layers are <g id="_N" data-name="N">; the Golden group inside carries a
-// duplicate-suffixed id (Golden, Golden-2, ...), so the ids are read back
-// from the file text instead of guessed. A missing file or any digit without
-// a Golden group is non-fatal: the values fall back to the dot-matrix font.
+// the id of its top-level layer — the whole digit that gets rasterized. The
+// layers are <g id="_N" data-name="N">; the ids are read back from the file
+// text so a re-export without them fails loudly instead of drawing nothing.
+// A missing file or any missing digit layer is non-fatal: the values fall
+// back to the dot-matrix font.
 void Renderer::loadDigits() {
     const std::string candidates[] = {
         exeDir() + std::string("res/") + kDigitsFile,
@@ -1147,36 +1181,22 @@ void Renderer::loadDigits() {
     ss << f.rdbuf();
     const std::string src = ss.str();
 
-    m_digitGoldenIds.assign(10, std::string());
+    // Each digit is its own top-level layer (id "_0".."_9") holding the whole
+    // digit; resolve every layer's id from the file text so a re-export with
+    // different ids still fails loudly instead of drawing nothing.
+    m_digitLayerIds.assign(10, std::string());
     for (int d = 0; d < 10; d++) {
-        // The digit's layer start; the segment ends at the next layer (the
-        // file lists them 9..0, so that is digit d-1; after _0 no layer
-        // follows) so a digit without a Golden group cannot pick up the
-        // next digit's.
-        const std::string layer =
-            "<g id=\"_" + std::to_string(d) + "\" data-name=\"" + std::to_string(d) + "\">";
-        const size_t p = src.find(layer);
-        if (p == std::string::npos) continue;
-        size_t end = std::string::npos;
-        if (d > 0) {
-            end = src.find("<g id=\"_" + std::to_string(d - 1) + "\"", p);
-        }
-        if (end == std::string::npos) end = src.size();
-        // The layer's Golden group: the first id="Golden... in the segment
-        // (the exporter keeps the first as id="Golden" — WITHOUT a data-name
-        // — and suffixes the duplicates as Golden-2, ... which carry one).
-        const size_t g = src.find("id=\"Golden", p);
-        if (g == std::string::npos || g >= end) continue;
-        const size_t q1 = src.find('"', g + 4);
-        if (q1 == std::string::npos) continue;
-        m_digitGoldenIds[d] = src.substr(g + 4, q1 - g - 4);
+        const std::string tag = "<g id=\"_" + std::to_string(d) + "\"";
+        if (src.find(tag) == std::string::npos) continue;
+        m_digitLayerIds[d] = "_" + std::to_string(d);
     }
     bool all = true;
-    for (int d = 0; d < 10; d++) all = all && !m_digitGoldenIds[d].empty();
+    for (int d = 0; d < 10; d++) all = all && !m_digitLayerIds[d].empty();
     m_digitsOk = all;
     if (!all) {
-        fprintf(stderr, "[tetris] digits svg %s: a digit layer without a \"Golden\" group "
-                        "was not found; the values use the dot-matrix font\n", kDigitsFile);
+        fprintf(stderr, "[tetris] digits svg %s: a digit layer (\"_0\"..\"_9\") "
+                        "was not found; the values use the dot-matrix font\n",
+                kDigitsFile);
     }
 }
 
@@ -1232,35 +1252,34 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             m_frameOk = false;
         }
     }
-    // The golden digits: one texture per digit (its Golden group, the full
-    // shared artboard mapped onto the texture), at the largest size any HUD
-    // value can draw — the tallest slot's kDigitHFrac (the score's; the
-    // width cap of a single digit never binds) — with the brightness boost
-    // (kDigitBrightness) baked in through a color-filter matrix (the bevel
-    // highlights burn out to white-hot, like the concept art). Smaller
-    // values downscale these with linear filtering.
+    // The golden digits: one texture per digit (its whole top-level layer,
+    // the full shared artboard mapped onto the texture), rasterized at the
+    // LARGEST HUD digit size — SCORE/LINES draw at kDigitBigFrac x the LEVEL
+    // slot's kDigitHFrac, so the texture is that size and LEVEL draws it
+    // scaled down — with the per-channel tone curve (kDigitToneR/G/B) baked
+    // in pixel-wise so the digits sit in the artwork's label gold with
+    // white-hot bevel highlights.
     if (m_digitsOk) {
         const float aspect = kDigitsW / kDigitsH;
-        float hPx = 0.0f;
-        for (const RectF* slot : { &L.score, &L.level, &L.lines }) {
-            const float sh = (slot->y1 - slot->y0) * kDigitHFrac;
-            const float swCap = (slot->x1 - slot->x0) * kDigitWFrac / aspect;
-            hPx = std::max(hPx, std::min(sh, swCap) * pxPerUnit);
-        }
+        const float hPx = (L.level.y1 - L.level.y0) * kDigitHFrac *
+                          kDigitBigFrac * pxPerUnit;
         const int digW = std::max(1, (int)std::lround(hPx * aspect));
         const int digH = std::max(1, (int)std::lround(hPx));
         m_digitImgs.assign(10, nullptr);
-        // The brightness boost as a color-filter matrix. The float[20] array
-        // is COLUMN-major in Skia's raster pipeline (matrix_4x5: the output
-        // rows are m[0..4], m[5..9], m[10..14], m[15..19], i.e. the R/G/B/A
-        // diagonal sits at m[0], m[6], m[12] and the alpha pass-through at
-        // m[18]) — a row-major layout here feeds red into alpha.
-        float m[20] = { kDigitBrightness, 0.0f, 0.0f, 0.0f, 0.0f,
-                        0.0f, kDigitBrightness, 0.0f, 0.0f, 0.0f,
-                        0.0f, 0.0f, kDigitBrightness, 0.0f, 0.0f,
-                        0.0f, 0.0f, 0.0f, 1.0f, 0.0f };
-        SkPaint brightPaint;
-        brightPaint.setColorFilter(SkColorFilters::Matrix(m));
+        // Piecewise-linear tone curve lookup over a 0..1 knot table.
+        const float* const tone[3] = { kDigitToneR[0], kDigitToneG[0],
+                                       kDigitToneB[0] };
+        auto curve = [](const float* tab, float v) {
+            for (int i = 1; i < kDigitToneN; i++) {
+                if (v <= tab[2 * i]) {
+                    const float x0 = tab[2 * i - 2], x1 = tab[2 * i];
+                    const float y0 = tab[2 * i - 1], y1 = tab[2 * i + 1];
+                    return x1 > x0 ? y0 + (v - x0) * (y1 - y0) / (x1 - x0)
+                                   : y1;
+                }
+            }
+            return tab[2 * kDigitToneN - 1];
+        };
         SkSVGPresentationContext pctx;
         for (int d = 0; d < 10; d++) {
             SkImageInfo info = SkImageInfo::MakeN32Premul(digW, digH,
@@ -1270,14 +1289,34 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             SkCanvas* c = surf->getCanvas();
             c->clear(SK_ColorTRANSPARENT);
             c->scale((float)digW / kDigitsW, (float)digH / kDigitsH);
-            m_digitsDom->renderNode(c, pctx, m_digitGoldenIds[d].c_str());
-            sk_sp<SkImage> img = surf->makeImageSnapshot();
-            if (!img) continue;
-            sk_sp<SkSurface> bright = SkSurfaces::Raster(info);
-            if (!bright) continue;
-            bright->getCanvas()->drawImage(img.get(), 0, 0, SkSamplingOptions(),
-                                           &brightPaint);
-            m_digitImgs[d] = bright->makeImageSnapshot();
+            m_digitsDom->renderNode(c, pctx, m_digitLayerIds[d].c_str());
+            // Bake the tone curve into the pixels: unpremultiply each RGB
+            // channel, map it through the curve, premultiply again, and copy
+            // the result into its own texture. N32Premul stores memory in
+            // B,G,R,A order, so color channel k lives at byte 2-k.
+            const size_t rowB = (size_t)digW * 4;
+            std::vector<uint8_t> px(rowB * digH);
+            if (!surf->readPixels(info, px.data(), rowB, 0, 0)) continue;
+            for (uint8_t* p = px.data(), *end = p + px.size(); p < end;
+                 p += 4) {
+                const int a = p[3];
+                if (!a) continue;
+                const float af = a / 255.0f;
+                uint8_t out[4];
+                out[3] = (uint8_t)a;
+                for (int k = 0; k < 3; k++) {
+                    const float v = (p[2 - k] / 255.0f) / af;
+                    const float t = curve(tone[k], v);
+                    int o = std::lround(t * af * 255.0f);
+                    out[2 - k] = (uint8_t)(o > 255 ? 255 : o);
+                }
+                p[0] = out[0];
+                p[1] = out[1];
+                p[2] = out[2];
+                p[3] = out[3];
+            }
+            const SkPixmap pm(info, px.data(), rowB);
+            m_digitImgs[d] = SkImages::RasterFromPixmapCopy(pm);
         }
         for (int d = 0; d < 10 && m_digitsOk; d++) {
             if (!m_digitImgs[d]) {

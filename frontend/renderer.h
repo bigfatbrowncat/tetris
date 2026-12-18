@@ -245,10 +245,16 @@ private:
     // SVGs are missing).
     void drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
                   float cell, float grow = 0.0f);
-    // Append a numeric value centered in its panel slot: the golden digits
-    // of res/digits.svg (into m_digitQuads), falling back to the dot-matrix
-    // font (into v) when the font file is missing.
-    void drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits);
+    // Append a numeric value in its panel slot: the golden digits of
+    // res/digits.svg (into m_digitQuads), falling back to the dot-matrix font
+    // (into v) when the font file is missing. All HUD values share the digit
+    // height `fixedH` (world units, the LEVEL slot's size — buildScene passes
+    // it), width-capped so long values shrink instead of overflowing, and are
+    // centered on the slot — the artwork's painted value area — so the values
+    // stay aligned with the background at any window size; dropFrac nudges the
+    // value down (screen-down = -y) by that fraction of the drawn height.
+    void drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits,
+                   float fixedH, float dropFrac = 0.0f);
     void drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
                      const std::string& sub, float grow = 0.0f);
     // Build the scene: the golden frames (around the locked cells + the ghost
@@ -287,10 +293,9 @@ private:
     // drops the frames (the ghost falls back to the dimmed gem).
     void loadBricks();
     // Parse res/digits.svg (the golden digit font) and resolve, per digit,
-    // the id of its "Golden" group (the beveled golden digit; the
-    // reference-only "Contour" object is never rendered). Non-fatal: a
-    // missing file or a digit without a Golden group falls the values back
-    // to the dot-matrix font (m_digitsOk).
+    // the id of its top-level layer (the whole digit: shadow, top shade and
+    // the golden bevel). Non-fatal: a missing file or a missing digit layer
+    // falls the values back to the dot-matrix font (m_digitsOk).
     void loadDigits();
     // Rasterize the parsed SVG DOMs into textures at the current board-cell
     // pixel size (re-run on every window size change, so the gems stay sharp
@@ -397,15 +402,16 @@ private:
     bool m_bricksOk = false;
     bool m_frameOk = false;
     // The golden digit font (res/digits.svg): every digit is a full-artboard
-    // layer whose "Golden" group is the beveled golden digit (the
-    // reference-only "Contour" object is never rendered). loadDigits parses
-    // the DOM and resolves each digit's Golden group id from the file text;
-    // rasterizeBricks rasterizes the groups (full artboard mapping, the
-    // kDigitBrightness boost baked in) into m_digitImgs at the largest HUD
-    // value size, re-run on every resize. drawValue draws the values from
-    // these (m_digitQuads); a missing file falls back to the dot-matrix font.
+    // top-level layer holding the entire digit. loadDigits parses the DOM and
+    // resolves each layer's id from the file text; rasterizeBricks rasterizes
+    // the whole layers (full artboard mapping, the per-channel tone curve
+    // kDigitToneR/G/B baked in pixel-wise) into m_digitImgs at the HUD's
+    // largest digit size (the LEVEL slot's x kDigitBigFrac), re-run on every
+    // resize.
+    // drawValue draws the values from these (m_digitQuads); a missing file
+    // falls back to the dot-matrix font.
     sk_sp<SkSVGDOM> m_digitsDom;
-    std::vector<std::string> m_digitGoldenIds;  // per digit 0..9
+    std::vector<std::string> m_digitLayerIds;  // per digit 0..9
     std::vector<sk_sp<SkImage>> m_digitImgs;
     bool m_digitsOk = false;
     std::vector<Quad> m_digitQuads;
