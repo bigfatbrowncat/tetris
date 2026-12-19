@@ -79,9 +79,13 @@ if(NOT CMAKE_BUILD_TYPE)
 endif()
 
 if(WIN32)
-    # Skia (Chromium-style GN build) and ANGLE are built with the dynamic
-    # CRT (/MD); the UI library and the app must match or the link fails
-    # with LNK2038 (RuntimeLibrary mismatch).
+    # Skia/ANGLE are built with the *static* CRT: the release libs come out
+    # MT_StaticRelease (cl.exe's default here — no GN arg passes a CRT flag),
+    # and the debug libs are built with /MTd (skia-world/build.py adds
+    # extra_cflags=["/MTd"] for the debug config). The app must match per
+    # configuration or the link fails with LNK2038 (RuntimeLibrary mismatch):
+    # /MTd for Debug, /MT otherwise — which is what this per-config setting
+    # does (libgamewindow links the matching Skia libs the same way).
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 

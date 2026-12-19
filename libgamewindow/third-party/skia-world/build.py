@@ -98,6 +98,21 @@ def gn_args(host: str, official: bool) -> str:
             # the mix would only add dead weight.
             "angle_enable_null=false",
         ]
+        if not official:
+            # <tetris> Static DEBUG CRT (/MTd) for the debug build. No GN
+            # arg or ninja rule passes a CRT flag, so cl.exe's default wins
+            # — and on this toolchain (VS 2022 17.14 / MSVC 14.44) that is
+            # the static *release* CRT: the release libs come out
+            # MT_StaticRelease, and a debug build without an explicit flag
+            # would too — mismatching the Debug app, which CMake compiles
+            # with /MTd (MTd_StaticDebug) → LNK2038 at link. extra_cflags
+            # reaches every target — Skia's own and the bundled
+            # third-party (ICU, ANGLE, freetype, ...) alike — through
+            # Skia's gn/BUILDCONFIG.gn
+            # (`default_configs += [ "//gn/skia:extra_flags" ]`), so the
+            # whole tree compiles with /MTd. The release build keeps the
+            # toolchain default (no extra flags, no rebuild churn).
+            args.append('extra_cflags=["/MTd"]')
     if host == "Darwin":
         args.append("skia_use_metal=true")
     if not win:
