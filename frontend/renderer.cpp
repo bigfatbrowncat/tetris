@@ -42,6 +42,7 @@
 #include <random>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -151,13 +152,18 @@ const char* const kGlowFile = "brick-glowing.svg";
 // is resolved from the file text at load). The digit textures get a
 // tonemapping baked in at rasterization — a per-channel tone curve
 // (kDigitToneR/G/B) — so the values sit in the artwork's gold, the same hue
-// as the painted labels, and the digit height derives from the LEVEL value
-// area: SCORE and LINES draw at kDigitBigFrac x kDigitHFrac of it, LEVEL at
-// kDigitHFrac (the texture is rasterized at the larger size; LEVEL draws it
-// scaled down; drawValue's kDigitWFrac width cap only shrinks pathological
-// long values).
+// as the painted labels. Each digit is pre-rendered ONCE, at init, into a
+// fixed kDigitTexSize x kDigitTexSize texture with a mip chain (rasterize
+// Digits) — the SVG is never re-rasterized on resize; the digit height on
+// screen derives from the LEVEL value area: SCORE and LINES draw at
+// kDigitBigFrac x kDigitHFrac of it, LEVEL at kDigitHFrac (drawValue's
+// kDigitWFrac width cap only shrinks pathological long values).
 const char* const kDigitsFile = "digits.svg";
 constexpr float kDigitsW = 360.149f, kDigitsH = 530.688f;  // the shared artboard
+// The pre-rendered digit texture's size (square; the whole artboard maps
+// onto it, and drawValue's quad carries the artboard's aspect, so the
+// non-uniform bake nets out to a uniform on-screen mapping).
+constexpr int kDigitTexSize = 256;
 // The tonemap: a per-channel piecewise-linear tone curve (input -> output,
 // 0..1, monotonic), baked pixel-wise at rasterization. A color-filter matrix
 // can only do a per-channel affine, which cannot crush the shadows and keep
@@ -320,6 +326,21 @@ sk_sp<SkSVGDOM> parseSvg(const std::string& path, float vw, float vh) {
     if (!dom) return nullptr;
     dom->setContainerSize(SkSize::Make(vw, vh));
     return dom;
+}
+
+// Piecewise-linear tone curve lookup over a 0..1 knot table (the digit
+// tonemap's per-channel curve; the table is a flat [][2] array of
+// input/output knots).
+float digitToneCurve(const float* tab, float v) {
+    for (int i = 1; i < kDigitToneN; i++) {
+        if (v <= tab[2 * i]) {
+            const float x0 = tab[2 * i - 2], x1 = tab[2 * i];
+            const float y0 = tab[2 * i - 1], y1 = tab[2 * i + 1];
+            return x1 > x0 ? y0 + (v - x0) * (y1 - y0) / (x1 - x0)
+                           : y1;
+        }
+    }
+    return tab[2 * kDigitToneN - 1];
 }
 
 }  // namespace
@@ -634,12 +655,17 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     // 9) The golden HUD digits (res/digits.svg's digit layers — the values
     //    of SCORE / LEVEL / LINES; drawValue falls back to the font atlas's
     //    dot-matrix digits when the file is missing, so the two never mix).
+    //    The digit textures are pre-rendered once (256x256, mipmapped —
+    //    rasterizeDigits), so they draw trilinearly like the field: each
+    //    quad maps the texture's full rect, so kFast is edge-safe and keeps
+    //    the mipmaps (kStrict would drop them).
     if (m_digitsOk && !m_digitQuads.empty()) {
         for (const Quad& q : m_digitQuads) {
             SkImage* tex = (q.tex >= 0 && q.tex < (int)m_digitImgs.size())
                                ? m_digitImgs[q.tex].get() : nullptr;
             if (!tex) continue;
-            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
+            drawQuad(canvas, q, tex, kTrilinear,
+                     SkCanvas::kFast_SrcRectConstraint);
         }
         submitted = true;
     }
@@ -1214,7 +1240,138 @@ void Renderer::loadDigits() {
         fprintf(stderr, "[tetris] digits svg %s: a digit layer (\"_0\"..\"_9\") "
                         "was not found; the values use the dot-matrix font\n",
                 kDigitsFile);
+        return;
     }
+    // Pre-render the digits ONCE (fixed 256x256 mipmapped textures) — the
+    // SVG is never re-rasterized on resize (the old per-resize rasterization
+    // made every window resize pay for ten full-artboard SVG renders).
+    rasterizeDigits();
+}
+
+// Pre-render the golden digits into fixed kDigitTexSize x kDigitTexSize
+// textures (once, at init — NOT on resize; the digit quads map the whole
+// texture, so nothing about the textures depends on the window size). Each
+// digit's top-level layer is rendered with the shared artboard mapped onto
+// the square (drawValue's quad carries the artboard's aspect, so the
+// non-uniform bake nets out to a uniform on-screen mapping), with the
+// per-channel tone curve (kDigitToneR/G/B) baked in pixel-wise so the digits
+// sit in the artwork's label gold with white-hot bevel highlights. The
+// raster image is then uploaded with a mip chain (the digit pass samples it
+// trilinearly — the digits are minified on small windows); on a mipmap
+// upload failure the raster image is kept (bilinear still works).
+//
+// The per-digit CPU work is heavy: the SVG's feGaussianBlur filters cost
+// ~150 ms per digit at 256x256 (the CPU blur engine), which sequentially
+// stalled the startup path for ~1.6 s — the first synchronous (resize)
+// frame's present handshake timed out behind it. The parsed DOM is
+// read-only for rendering (digits.svg has no <text> nodes; the only mutable
+// state in Skia's SVG module is the text-shaping cache), so the ten digits
+// rasterize CONCURRENTLY — one digit per worker thread, round-robin — and
+// only the (cheap) mip-chain GPU upload stays on this thread. A worker that
+// throws leaves its digit empty: the values fall back to the dot-matrix
+// font, as for any rasterization failure.
+void Renderer::rasterizeDigits() {
+    const auto tStart = std::chrono::steady_clock::now();
+    m_digitImgs.assign(10, nullptr);
+    const float* const tone[3] = { kDigitToneR[0], kDigitToneG[0],
+                                   kDigitToneB[0] };
+    // The baked pixels, per digit (empty = failed / not rendered).
+    std::vector<std::vector<uint8_t>> baked(10);
+
+    auto renderDigit = [&](size_t d) {
+        const SkImageInfo info = SkImageInfo::MakeN32Premul(
+            kDigitTexSize, kDigitTexSize, SkColorSpace::MakeSRGB());
+        sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
+        if (!surf) return;
+        SkCanvas* c = surf->getCanvas();
+        c->clear(SK_ColorTRANSPARENT);
+        // The shared artboard maps onto the whole square texture.
+        c->scale((float)kDigitTexSize / kDigitsW,
+                 (float)kDigitTexSize / kDigitsH);
+        SkSVGPresentationContext pctx;
+        m_digitsDom->renderNode(c, pctx, m_digitLayerIds[d].c_str());
+        // Bake the tone curve into the pixels: unpremultiply each RGB
+        // channel, map it through the curve, premultiply again, and copy
+        // the result into its own texture. kN32Premul's byte order is
+        // platform-dependent — B,G,R,A in memory on Linux/Windows, but
+        // R,G,B,A on Apple platforms (there kN32 IS kRGBA_8888, Skia's
+        // SK_PMCOLOR_BYTE_ORDER(R,G,B,A)) — so resolve each channel's
+        // byte from the color type. A fixed 2-k indexing ran the R and B
+        // curves swapped on Mac, turning the golden digits olive.
+        const bool rgbaOrder = info.colorType() == kRGBA_8888_SkColorType;
+        const int chByte[3] = { rgbaOrder ? 0 : 2, 1, rgbaOrder ? 2 : 0 };
+        const size_t rowB = (size_t)kDigitTexSize * 4;
+        std::vector<uint8_t> px(rowB * kDigitTexSize);
+        if (!surf->readPixels(info, px.data(), rowB, 0, 0)) return;
+        for (uint8_t* p = px.data(), *end = p + px.size(); p < end; p += 4) {
+            const int a = p[3];
+            if (!a) continue;
+            const float af = a / 255.0f;
+            uint8_t out[4];
+            out[3] = (uint8_t)a;
+            for (int k = 0; k < 3; k++) {
+                const float v = (p[chByte[k]] / 255.0f) / af;
+                const float t = digitToneCurve(tone[k], v);
+                int o = std::lround(t * af * 255.0f);
+                out[chByte[k]] = (uint8_t)(o > 255 ? 255 : o);
+            }
+            p[0] = out[0];
+            p[1] = out[1];
+            p[2] = out[2];
+            p[3] = out[3];
+        }
+        baked[d] = std::move(px);
+    };
+
+    const unsigned hw = std::thread::hardware_concurrency();
+    const size_t nthreads = std::min<size_t>(10, hw ? hw : 1);
+    std::vector<std::thread> workers;
+    workers.reserve(nthreads);
+    for (size_t t = 0; t < nthreads; t++) {
+        workers.emplace_back([&, t] {
+            for (size_t d = t; d < 10; d += nthreads) {
+                try {
+                    renderDigit(d);
+                } catch (...) {
+                    // Leave the digit empty: the dot-matrix fallback covers
+                    // it (the per-digit check below reports it).
+                }
+            }
+        });
+    }
+    for (std::thread& w : workers) w.join();
+
+    // The GPU uploads (mip chains) on this thread — ~2 ms each, negligible.
+    const size_t rowB = (size_t)kDigitTexSize * 4;
+    for (int d = 0; d < 10; d++) {
+        if (baked[d].empty()) continue;
+        const SkImageInfo info = SkImageInfo::MakeN32Premul(
+            kDigitTexSize, kDigitTexSize, SkColorSpace::MakeSRGB());
+        const SkPixmap pm(info, baked[d].data(), rowB);
+        sk_sp<SkImage> img = SkImages::RasterFromPixmapCopy(pm);
+        if (!img) continue;
+        // Upload with a mip chain (like the field image); keep the raster
+        // image when the mipmap upload fails.
+        if (sk_sp<SkImage> mip = SkImages::TextureFromImage(
+                m_gr.get(), img.get(), skgpu::Mipmapped::kYes)) {
+            img = std::move(mip);
+        }
+        m_digitImgs[d] = std::move(img);
+    }
+    for (int d = 0; d < 10 && m_digitsOk; d++) {
+        if (!m_digitImgs[d]) {
+            fprintf(stderr, "[tetris] digit %d rasterization failed at %dx%d; "
+                            "the values use the dot-matrix font\n",
+                    d, kDigitTexSize, kDigitTexSize);
+            m_digitsOk = false;
+        }
+    }
+    fprintf(stderr, "[tetris] digit textures: 10 x %dx%dx4 mipmapped in %.0f ms "
+                    "(%zu worker threads)\n",
+            kDigitTexSize, kDigitTexSize,
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - tStart).count(),
+            nthreads);
 }
 
 // Rasterize the parsed SVG DOMs into textures at the board cell's current
@@ -1224,7 +1381,7 @@ void Renderer::loadDigits() {
 // stays a plain textured draw. A rasterization failure degrades to the
 // solid-color fallback (bricks) / no frames.
 void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
-    if (!m_bricksOk && !m_frameOk && !m_glowOk && !m_digitsOk) return;
+    if (!m_bricksOk && !m_frameOk && !m_glowOk) return;
 
     // The cell's pixel size at this window size.
     const Layout L = computeLayout(pw, ph);
@@ -1269,88 +1426,9 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             m_frameOk = false;
         }
     }
-    // The golden digits: one texture per digit (its whole top-level layer,
-    // the full shared artboard mapped onto the texture), rasterized at the
-    // LARGEST HUD digit size — SCORE/LINES draw at kDigitBigFrac x the LEVEL
-    // slot's kDigitHFrac, so the texture is that size and LEVEL draws it
-    // scaled down — with the per-channel tone curve (kDigitToneR/G/B) baked
-    // in pixel-wise so the digits sit in the artwork's label gold with
-    // white-hot bevel highlights.
-    if (m_digitsOk) {
-        const float aspect = kDigitsW / kDigitsH;
-        const float hPx = (L.level.y1 - L.level.y0) * kDigitHFrac *
-                          kDigitBigFrac * pxPerUnit;
-        const int digW = std::max(1, (int)std::lround(hPx * aspect));
-        const int digH = std::max(1, (int)std::lround(hPx));
-        m_digitImgs.assign(10, nullptr);
-        // Piecewise-linear tone curve lookup over a 0..1 knot table.
-        const float* const tone[3] = { kDigitToneR[0], kDigitToneG[0],
-                                       kDigitToneB[0] };
-        auto curve = [](const float* tab, float v) {
-            for (int i = 1; i < kDigitToneN; i++) {
-                if (v <= tab[2 * i]) {
-                    const float x0 = tab[2 * i - 2], x1 = tab[2 * i];
-                    const float y0 = tab[2 * i - 1], y1 = tab[2 * i + 1];
-                    return x1 > x0 ? y0 + (v - x0) * (y1 - y0) / (x1 - x0)
-                                   : y1;
-                }
-            }
-            return tab[2 * kDigitToneN - 1];
-        };
-        SkSVGPresentationContext pctx;
-        for (int d = 0; d < 10; d++) {
-            SkImageInfo info = SkImageInfo::MakeN32Premul(digW, digH,
-                                                          SkColorSpace::MakeSRGB());
-            sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
-            if (!surf) continue;
-            SkCanvas* c = surf->getCanvas();
-            c->clear(SK_ColorTRANSPARENT);
-            c->scale((float)digW / kDigitsW, (float)digH / kDigitsH);
-            m_digitsDom->renderNode(c, pctx, m_digitLayerIds[d].c_str());
-            // Bake the tone curve into the pixels: unpremultiply each RGB
-            // channel, map it through the curve, premultiply again, and copy
-            // the result into its own texture. kN32Premul's byte order is
-            // platform-dependent — B,G,R,A in memory on Linux/Windows, but
-            // R,G,B,A on Apple platforms (there kN32 IS kRGBA_8888, Skia's
-            // SK_PMCOLOR_BYTE_ORDER(R,G,B,A)) — so resolve each channel's
-            // byte from the color type. A fixed 2-k indexing ran the R and B
-            // curves swapped on Mac, turning the golden digits olive.
-            const bool rgbaOrder = info.colorType() == kRGBA_8888_SkColorType;
-            const int chByte[3] = { rgbaOrder ? 0 : 2, 1, rgbaOrder ? 2 : 0 };
-            const size_t rowB = (size_t)digW * 4;
-            std::vector<uint8_t> px(rowB * digH);
-            if (!surf->readPixels(info, px.data(), rowB, 0, 0)) continue;
-            for (uint8_t* p = px.data(), *end = p + px.size(); p < end;
-                 p += 4) {
-                const int a = p[3];
-                if (!a) continue;
-                const float af = a / 255.0f;
-                uint8_t out[4];
-                out[3] = (uint8_t)a;
-                for (int k = 0; k < 3; k++) {
-                    const float v = (p[chByte[k]] / 255.0f) / af;
-                    const float t = curve(tone[k], v);
-                    int o = std::lround(t * af * 255.0f);
-                    out[chByte[k]] = (uint8_t)(o > 255 ? 255 : o);
-                }
-                p[0] = out[0];
-                p[1] = out[1];
-                p[2] = out[2];
-                p[3] = out[3];
-            }
-            const SkPixmap pm(info, px.data(), rowB);
-            m_digitImgs[d] = SkImages::RasterFromPixmapCopy(pm);
-        }
-        for (int d = 0; d < 10 && m_digitsOk; d++) {
-            if (!m_digitImgs[d]) {
-                fprintf(stderr, "[tetris] digit %d rasterization failed at %dx%d; "
-                                "the values use the dot-matrix font\n",
-                        d, digW, digH);
-                m_digitsOk = false;
-            }
-        }
-
-    }
+    // The golden digits are NOT rasterized here anymore: they are pre-rendered
+    // once, at init, into fixed 256x256 mipmapped textures (rasterizeDigits),
+    // so a window resize never re-renders the digits' SVG.
     // The glow box: the same density as the brick art (the glow SVG's gem
     // matches the 220x219 brick box, centered), over the kGlowSpan-wide box
     // (the viewBox + margin), so the texture is (kGlowSpan/kSvgW x

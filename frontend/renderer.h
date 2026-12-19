@@ -294,9 +294,20 @@ private:
     void loadBricks();
     // Parse res/digits.svg (the golden digit font) and resolve, per digit,
     // the id of its top-level layer (the whole digit: shadow, top shade and
-    // the golden bevel). Non-fatal: a missing file or a missing digit layer
-    // falls the values back to the dot-matrix font (m_digitsOk).
+    // the golden bevel), then pre-render the digits into fixed 256x256
+    // mipmapped textures (rasterizeDigits, once — no re-rasterization on
+    // resize). Non-fatal: a missing file or a missing digit layer falls the
+    // values back to the dot-matrix font (m_digitsOk).
     void loadDigits();
+    // Pre-render the parsed digit layers into fixed kDigitTexSize x
+    // kDigitTexSize textures (the tone curve baked in pixel-wise, uploaded
+    // with a mip chain). The ten digits rasterize concurrently on worker
+    // threads (the parsed DOM is read-only for rendering): the SVG's blur
+    // filters cost ~150 ms per digit at this size, and sequentially they
+    // stalled the startup path. Called once from loadDigits at init — the
+    // digit textures are size-independent, so a window resize never
+    // re-renders the digits' SVG.
+    void rasterizeDigits();
     // Rasterize the parsed SVG DOMs into textures at the current board-cell
     // pixel size (re-run on every window size change, so the gems stay sharp
     // at any size); the raster SkImages are cached and uploaded to the GPU
@@ -402,12 +413,14 @@ private:
     bool m_bricksOk = false;
     bool m_frameOk = false;
     // The golden digit font (res/digits.svg): every digit is a full-artboard
-    // top-level layer holding the entire digit. loadDigits parses the DOM and
-    // resolves each layer's id from the file text; rasterizeBricks rasterizes
-    // the whole layers (full artboard mapping, the per-channel tone curve
-    // kDigitToneR/G/B baked in pixel-wise) into m_digitImgs at the HUD's
-    // largest digit size (the LEVEL slot's x kDigitBigFrac), re-run on every
-    // resize.
+    // top-level layer holding the entire digit. loadDigits parses the DOM,
+    // resolves each layer's id from the file text, and pre-renders the
+    // digits ONCE (rasterizeDigits) into fixed 256x256 textures — the whole
+    // artboard mapped onto the square, the per-channel tone curve
+    // kDigitToneR/G/B baked in pixel-wise, uploaded with a mip chain and
+    // sampled trilinearly. The textures are size-independent: a window
+    // resize NEVER re-renders the digits' SVG (the old per-resize
+    // rasterization was the slow path).
     // drawValue draws the values from these (m_digitQuads); a missing file
     // falls back to the dot-matrix font.
     sk_sp<SkSVGDOM> m_digitsDom;
