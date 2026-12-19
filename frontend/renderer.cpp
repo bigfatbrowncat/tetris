@@ -1292,8 +1292,14 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             m_digitsDom->renderNode(c, pctx, m_digitLayerIds[d].c_str());
             // Bake the tone curve into the pixels: unpremultiply each RGB
             // channel, map it through the curve, premultiply again, and copy
-            // the result into its own texture. N32Premul stores memory in
-            // B,G,R,A order, so color channel k lives at byte 2-k.
+            // the result into its own texture. kN32Premul's byte order is
+            // platform-dependent — B,G,R,A in memory on Linux/Windows, but
+            // R,G,B,A on Apple platforms (there kN32 IS kRGBA_8888, Skia's
+            // SK_PMCOLOR_BYTE_ORDER(R,G,B,A)) — so resolve each channel's
+            // byte from the color type. A fixed 2-k indexing ran the R and B
+            // curves swapped on Mac, turning the golden digits olive.
+            const bool rgbaOrder = info.colorType() == kRGBA_8888_SkColorType;
+            const int chByte[3] = { rgbaOrder ? 0 : 2, 1, rgbaOrder ? 2 : 0 };
             const size_t rowB = (size_t)digW * 4;
             std::vector<uint8_t> px(rowB * digH);
             if (!surf->readPixels(info, px.data(), rowB, 0, 0)) continue;
@@ -1305,10 +1311,10 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
                 uint8_t out[4];
                 out[3] = (uint8_t)a;
                 for (int k = 0; k < 3; k++) {
-                    const float v = (p[2 - k] / 255.0f) / af;
+                    const float v = (p[chByte[k]] / 255.0f) / af;
                     const float t = curve(tone[k], v);
                     int o = std::lround(t * af * 255.0f);
-                    out[2 - k] = (uint8_t)(o > 255 ? 255 : o);
+                    out[chByte[k]] = (uint8_t)(o > 255 ? 255 : o);
                 }
                 p[0] = out[0];
                 p[1] = out[1];
