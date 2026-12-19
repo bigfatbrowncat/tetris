@@ -124,8 +124,8 @@ target_link_libraries(tetrisfront PUBLIC
 #  methods + writeBmp (defined by tetrisfront). Listing tetrisfront before
 #  gamewindow resolves the cycle on all three linkers (each pulls the
 #  other's members for the symbols still undefined when it is scanned); the
-#  circularity between the Skia static libraries themselves stays wrapped in
-#  a linker group in libgamewindow/CMakeLists.txt.
+#  circularity between the Skia static libraries themselves is handled in
+#  libgamewindow/CMakeLists.txt (a linker group where the linker has one).
 # ----------------------------------------------------------------------------
 add_executable(tetris main.cpp)
 target_link_libraries(tetris PRIVATE

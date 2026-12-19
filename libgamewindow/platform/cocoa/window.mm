@@ -288,11 +288,14 @@ static void fsLog(const char* what) {
     if (s_heldKeys.erase(code) != 0)
         s_keys.push_back({k, 0});
 }
-- (void)resignKey {
-    // The view stopped being the key view (window lost focus / the app
-    // deactivated): the key-ups of still-held keys are not guaranteed to
-    // arrive — flush them so the game's "held" state cannot go stale.
-    [super resignKey];
+@end
+
+// The window stopped being key (focus lost to another app / a Space switch):
+// the key-ups of still-held keys are NOT guaranteed to arrive — flush them so
+// the game's "held" state cannot go stale. Called from the delegate's
+// windowDidResignKey: (NSView has no resignKey hook — the old -resignKey
+// override here never fired).
+static void flushHeldKeys() {
     std::lock_guard<std::mutex> lk(s_keyMutex);
     for (unsigned short code : s_heldKeys) {
         const int k = mapKey(code);
@@ -300,7 +303,6 @@ static void fsLog(const char* what) {
     }
     s_heldKeys.clear();
 }
-@end
 
 // The window, with one override: the standard constrainFrameRect:toScreen:
 // keeps a window's title bar reachable on screen, which would clamp the
@@ -327,6 +329,10 @@ static void fsLog(const char* what) {
     (void)sender;
     s_quit = true; // block the raw close; the main loop performs a clean shutdown
     return NO;
+}
+- (void)windowDidResignKey:(NSNotification*)note {
+    (void)note;
+    flushHeldKeys();
 }
 - (void)windowWillEnterFullScreen:(NSNotification*)note {
     (void)note;

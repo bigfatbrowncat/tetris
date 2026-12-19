@@ -154,13 +154,20 @@ if(NOT SKIA_LIBS)
         "build.py, or leave SKIA_OUT_DIR unset so CMake builds it.")
 endif()
 
-# The circular dependencies between the Skia static libraries need either a
-# linker group (GNU ld) or a repeated library list (macOS ld64 has no
-# --start-group); MSVC takes the .lib paths as-is.
-if(MSVC)
+# The circular dependencies between the Skia static libraries:
+#   - GNU ld: --start-group/--end-group (the group is rescanned until closed).
+#   - MSVC: takes the .lib paths as-is (link.exe resolves as needed).
+#   - Apple ld64: no --start-group. The old workaround — repeating the whole
+#     list, because older ld64 rescanned every occurrence — is dead on
+#     current ld64: it IGNORES duplicate libraries on the link line and
+#     warns about them ("ignoring duplicate libraries"; verified with a
+#     minimal cyclic-archive pair, ld-1267: the repeated copies are dropped
+#     and the link fails exactly as with a single pass). The tetris link
+#     already ran as a single pass over this list (the duplicates were
+#     ignored) and resolved, so the libraries are listed ONCE: same
+#     effective link, no warning.
+if(MSVC OR APPLE)
     set(SKIA_LINK_LIBS ${SKIA_LIBS})
-elseif(APPLE)
-    set(SKIA_LINK_LIBS ${SKIA_LIBS} ${SKIA_LIBS} ${SKIA_LIBS})
 else()
     set(SKIA_LINK_LIBS -Wl,--start-group ${SKIA_LIBS} -Wl,--end-group)
 endif()

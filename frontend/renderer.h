@@ -105,7 +105,10 @@ struct Layout {
 class Renderer {
 public:
     Renderer();
-    ~Renderer();
+    // Virtual: TetrisFrontend holds this behind a unique_ptr, which deletes a
+    // DERIVED object (the platform renderer) — deleting through a non-virtual
+    // destructor is undefined behavior (-Wdelete-abstract-non-virtual-dtor).
+    virtual ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
