@@ -1,0 +1,202 @@
+# ============================================================================
+#  libgamewindow — the cross-platform UI half of the project (static library)
+#  ---------------------------------------------------------------------------
+#  Everything common (possibly shared between different applications) lives
+#  here; everything specific to the Tetris game (backend/, frontend/) stays in
+#  the repo root and links this library:
+#
+#    ui/window.h               platform-neutral window/input C API
+#    platform/cocoa/           Cocoa window + input (window.mm) and the
+#                              Skia Metal renderer hooks (renderer.mm)
+#    platform/gtk/             GTK4 window + input (window.cpp) and the
+#                              Skia Vulkan (headless) renderer hooks
+#                              (renderer.cpp)
+#    platform/win32/           Win32+DComp+D3D11 window + input (window.cpp)
+#                              and the Skia GL/ANGLE renderer hooks
+#                              (renderer.cpp)
+#    third-party/skia-world/   prebuilt Skia static libraries (see its build
+#                              scripts); SKIA_OUT_DIR points at the out dir
+#                              of the skia-world build for this platform +
+#                              configuration:
+#    Linux:   third-party/skia-world/out/static-{debug,release} (the
+#             prebuilt dirs, built by build-linux.{debug,release}.sh —
+#             Vulkan, headless, bundled freetype/harfbuzz/icu/webp)
+#    Windows: own skia-world build with
+#             skia_use_gl=true skia_use_egl=true skia_use_angle=true
+#             (the rest as in build-linux.release.sh, minus the Vulkan bits,
+#             plus bundled zlib) — skia-world/build.py links ANGLE
+#             statically into the same out dir (no DLLs); the EGL pbuffer
+#             over the D3D11 scene texture is the render target
+#    macOS:   own skia-world build with skia_use_metal=true (the rest as in
+#             build-linux.release.sh, minus the Vulkan bits)
+#
+#  Skia is the common drawing component; only its initialization is
+#  platform-specific. Each platform module's renderer.{h,cpp,mm}
+#  (tetris::platform::<os>::Renderer) is exactly that initialization: it
+#  creates the GrDirectContext for the platform's backend (Vulkan / GL-on-
+#  ANGLE / Metal), wraps the render surface, and hands the rendered frames
+#  over to the window's presentation path. The game's common renderer
+#  (frontend/renderer.{h,cpp} in the repo root) only uses the cross-platform
+#  Skia API on top of it.
+#
+#  Coupling note: the platform renderer hooks subclass the game's common
+#  tetris::frontend::Renderer (the frame flow lives in the base class, the
+#  platform hooks fill in its marked points), so this library's renderer
+#  sources include the game's frontend/ + backend/ headers (the PRIVATE
+#  includes below). The library's public surface — ui/window.h plus the Skia
+#  includes and libraries — stays free of game headers.
+#
+#  Build: from the repo root (add_subdirectory); the root project sets the
+#  C++ standard and the MSVC flags. The renderer threading contract follows
+#  the presentation path:
+#    macOS: the game thread owns the renderer (init/frame/shutdown); the UI
+#           thread only pumps events and must never render.
+#    Linux: the UI (GTK) thread owns the renderer — it runs single-threaded,
+#           driven from the GL area's render callback (compositor-paced).
+#    Windows: the UI (Win32) thread owns the renderer — single-threaded,
+#           driven from the message pump once per displayed frame, exactly
+#           like the Linux path.
+# ============================================================================
+
+# ----------------------------------------------------------------------------
+#  Skia — prebuilt static libraries (third-party/skia-world)
+# ----------------------------------------------------------------------------
+# SKIA_OUT_DIR: the skia-world out dir holding the prebuilt Skia libraries
+# for this platform + configuration. Linux defaults to the repo's prebuilt
+# dirs (out/static-{debug,release}, matching CMAKE_BUILD_TYPE); Windows and
+# macOS need their own skia-world builds (see the header comment for the GN
+# args) — point SKIA_OUT_DIR at one, e.g.
+#   -DSKIA_OUT_DIR=/path/to/skia-world/out/win-release
+string(TOLOWER "${CMAKE_BUILD_TYPE}" _gamewindow_cfg)
+if(NOT DEFINED SKIA_OUT_DIR)
+    set(SKIA_OUT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world/out/static-${_gamewindow_cfg}")
+endif()
+set(SKIA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world/skia")
+if(NOT IS_DIRECTORY ${SKIA_OUT_DIR})
+    message(FATAL_ERROR
+        "SKIA_OUT_DIR (${SKIA_OUT_DIR}) does not exist. Build Skia with the "
+        "libgamewindow/third-party/skia-world scripts (see the CMakeLists.txt "
+        "header) or pass -DSKIA_OUT_DIR=<skia-world out dir>.")
+endif()
+
+# All the prebuilt Skia static libraries in the out dir (on Windows this also
+# picks up ANGLE's static libs — libEGL_static.lib, libGLESv2_static.lib,
+# translator.lib, ... — built by the patched skia-world build; libskia.lib
+# already bundles all of ANGLE, so the extras are harmless duplicates under
+# lazy archive extraction).
+if(WIN32)
+    file(GLOB SKIA_LIBS "${SKIA_OUT_DIR}/*.lib")
+else()
+    file(GLOB SKIA_LIBS "${SKIA_OUT_DIR}/lib*.a")
+    # libpathkit.a is a standalone copy of the path-ops/path-measurement
+    # objects that libskia.a already contains (it was built from its own
+    # Skia checkout, so its duplicates don't even match); linking it
+    # alongside libskia.a fails with multiple definitions.
+    list(REMOVE_ITEM SKIA_LIBS "${SKIA_OUT_DIR}/libpathkit.a")
+endif()
+if(NOT SKIA_LIBS)
+    message(FATAL_ERROR "No Skia static libraries found in ${SKIA_OUT_DIR}")
+endif()
+
+# The circular dependencies between the Skia static libraries need either a
+# linker group (GNU ld) or a repeated library list (macOS ld64 has no
+# --start-group); MSVC takes the .lib paths as-is.
+if(MSVC)
+    set(SKIA_LINK_LIBS ${SKIA_LIBS})
+elseif(APPLE)
+    set(SKIA_LINK_LIBS ${SKIA_LIBS} ${SKIA_LIBS} ${SKIA_LIBS})
+else()
+    set(SKIA_LINK_LIBS -Wl,--start-group ${SKIA_LIBS} -Wl,--end-group)
+endif()
+
+# ----------------------------------------------------------------------------
+#  Platform module selection (platform detected at configure time)
+# ----------------------------------------------------------------------------
+if(APPLE)
+    set(UI_SOURCES platform/cocoa/window.mm)
+    set(RENDERER_SOURCES platform/cocoa/renderer.mm)
+    # Metal/QuartzCore: the CAMetalLayer presentation path (renderer);
+    # Cocoa: the window + input (UI layer).
+    set(UI_LINK
+        "-framework Cocoa"
+        "-framework QuartzCore"
+        "-framework Metal")
+    # z: Skia is built with skia_use_system_zlib (libpng/freetype/dng use it).
+    set(EXTRA_LIBS z)
+elseif(WIN32)
+    set(UI_SOURCES platform/win32/window.cpp)
+    set(RENDERER_SOURCES platform/win32/renderer.cpp)
+    # d3d11/dxgi: the UI layer's device + composition swap chain, and
+    # ANGLE's DirectX11 backend; dcomp: the DirectComposition binding;
+    # d3dcompiler: the blit shader (D3DCompile2, compiles the full-screen
+    # image HLSL at runtime); dxguid: ANGLE's d3d11 backend (COM IIDs);
+    # gdi32: Skia's Windows font manager; user32: the window + message pump;
+    # synchronization: ANGLE's SimpleMutex uses the Windows 8+ WaitOnAddress
+    # API, which skia.lib references.
+    # (ANGLE is linked statically — its libs come from SKIA_OUT_DIR via
+    # SKIA_LINK_LIBS; no DLLs are copied.)
+    set(UI_LINK d3d11 dxgi dcomp d3dcompiler dxguid gdi32 user32 synchronization)
+else()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GTK4 REQUIRED IMPORTED_TARGET gtk4)
+    pkg_check_modules(ADWAITA REQUIRED IMPORTED_TARGET libadwaita-1)
+    pkg_check_modules(EPOXY REQUIRED IMPORTED_TARGET epoxy)
+    pkg_check_modules(EGL REQUIRED IMPORTED_TARGET egl)
+    pkg_check_modules(LIBDRM REQUIRED IMPORTED_TARGET libdrm)
+    # vulkan.h (the Vulkan API headers; the loader is the system libvulkan):
+    # shipped in a subdirectory on most distros, so search it explicitly.
+    find_path(VULKAN_INCLUDE_DIR vulkan.h
+        PATHS /usr/include/vulkan /usr/local/include/vulkan)
+    if(NOT VULKAN_INCLUDE_DIR)
+        message(FATAL_ERROR
+            "vulkan.h not found. Install the Vulkan headers (e.g. "
+            "libvulkan-dev / vulkan-headers).")
+    endif()
+    set(UI_SOURCES platform/gtk/window.cpp)
+    set(RENDERER_SOURCES platform/gtk/renderer.cpp)
+    set(EXTRA_INCLUDES ${VULKAN_INCLUDE_DIR})
+    # libdrm: drm_fourcc.h (DRM_FORMAT_ABGR8888 — the fourcc of the dma-buf
+    # the renderer exports each frame).
+    set(UI_LINK PkgConfig::GTK4 PkgConfig::ADWAITA PkgConfig::EPOXY PkgConfig::EGL PkgConfig::LIBDRM)
+    # vulkan: the headless Skia Vulkan backend (the scene image + the
+    # per-frame dma-buf export); z: Skia is built with skia_use_system_zlib;
+    # pthread: Skia's thread primitives.
+    set(EXTRA_LIBS vulkan z pthread)
+endif()
+
+# ----------------------------------------------------------------------------
+#  gamewindow — the UI static library (libgamewindow.a): the window/input
+#  implementation of ui/window.h + the per-OS Skia renderer hooks.
+# ----------------------------------------------------------------------------
+add_library(gamewindow STATIC
+    ${UI_SOURCES}
+    ${RENDERER_SOURCES})
+target_include_directories(gamewindow PUBLIC
+    ${CMAKE_CURRENT_SOURCE_DIR} # ui/window.h etc.
+    ${SKIA_ROOT}/include        # Skia public headers (<gpu/...>, <core/...>,
+                                #  <codec/...>)
+    ${SKIA_ROOT}/include/core   # flat public headers (<SkSurface.h>, ...)
+    ${SKIA_ROOT}                # Skia headers include each other as "include/..."
+    ${EXTRA_INCLUDES})          # platform extras (Linux: the vulkan.h dir)
+target_include_directories(gamewindow PRIVATE
+    ${PROJECT_SOURCE_DIR}          # frontend/renderer.h — the common renderer
+                                   # the platform hooks subclass
+    ${PROJECT_SOURCE_DIR}/backend) # tetris_backend.h (included by it)
+if(WIN32)
+    # ANGLE's headers (EGL/egl.h, EGL/eglext_angle.h, KHR/khrplatform.h) —
+    # the same include dir the skia-world build used for ANGLE. EGLAPI=
+    # empty: the khronos headers would otherwise declare the EGL entry
+    # points __declspec(dllimport) (khrplatform.h, _WIN32), which breaks
+    # the static link — the same define ANGLE's own static config uses.
+    target_include_directories(gamewindow PRIVATE
+        ${SKIA_ROOT}/third_party/externals/angle2/include)
+    target_compile_definitions(gamewindow PRIVATE "EGLAPI=")
+endif()
+# The Skia libraries + the platform's system libs/frameworks are PUBLIC: the
+# game's frontend (tetrisfront) draws with the cross-platform Skia API and
+# the executable's link needs the platform libs the window/renderer objects
+# reference.
+target_link_libraries(gamewindow PUBLIC
+    ${SKIA_LINK_LIBS}
+    ${EXTRA_LIBS}
+    ${UI_LINK})

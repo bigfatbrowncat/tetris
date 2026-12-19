@@ -18,15 +18,15 @@
 //  platform's backend (Vulkan / GL-on-ANGLE / Metal), the render surface
 //  (the offscreen image, the ANGLE pbuffer, the CAMetalLayer drawable), the
 //  resize path, the frame handover, the present sync, the screenshot
-//  capture — are implemented by one subclass per platform, in files that
-//  mirror this one:
+//  capture — are implemented by one subclass per platform, in the libgamewindow
+//  UI library's platform modules:
 //
-//    platform/cocoa/renderer.{h,mm}    tetris::platform::cocoa::Renderer
+//    libgamewindow/platform/cocoa/renderer.{h,mm}    tetris::platform::cocoa::Renderer
 //        Metal; Skia presents to the window (threaded mode).
-//    platform/gtk/renderer.{h,cpp}     tetris::platform::gtk::Renderer
+//    libgamewindow/platform/gtk/renderer.{h,cpp}     tetris::platform::gtk::Renderer
 //        Headless Vulkan; the scene renders into an offscreen image that is
 //        exported as a dma-buf and blitted 1:1 by the GTK GL area.
-//    platform/win32/renderer.{h,cpp}   tetris::platform::win32::Renderer
+//    libgamewindow/platform/win32/renderer.{h,cpp}   tetris::platform::win32::Renderer
 //        GL (GLES) on ANGLE over the UI layer's D3D11 device; the scene
 //        renders into the UI layer's scene texture (DirectComposition
 //        presentation).

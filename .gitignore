@@ -4,7 +4,7 @@
 .DS_Store
 .idea
 .openidea
-/third-party/skia-world/out
+/libgamewindow/third-party/skia-world/out
 tmp
 bugs
 build

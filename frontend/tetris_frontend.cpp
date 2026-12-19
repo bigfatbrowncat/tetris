@@ -1,6 +1,6 @@
 // TetrisFrontend implementation: game loop over TetrisBackend + Renderer.
-// Platform-agnostic: the concrete Renderer is provided by the platform
-// module (createRenderer, see frontend/renderer.h).
+// Platform-agnostic: the concrete Renderer is provided by the libgamewindow
+// platform module (createRenderer, see frontend/renderer.h).
 #include "tetris_frontend.h"
 
 #include "renderer.h"

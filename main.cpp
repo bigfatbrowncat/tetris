@@ -1,11 +1,12 @@
 // ============================================================================
 //  Tetris — entry point (platform-neutral wiring).
 //  ---------------------------------------------------------------------------
-//  Everything OS-specific lives in the platform modules (platform/cocoa/
-//  on macOS, platform/gtk/ on Linux, platform/win32/ on Windows): window
-//  creation, event pumping, key mapping, and the platform part of the
-//  renderer (the concrete tetris::platform::<os>::Renderer behind the
-//  common tetris::frontend::Renderer).
+//  Everything OS-specific lives in the libgamewindow UI library
+//  (libgamewindow/platform/cocoa/ on macOS, libgamewindow/platform/gtk/
+//  on Linux, libgamewindow/platform/win32/ on Windows): window creation,
+//  event pumping, key mapping, and the platform part of the renderer (the
+//  concrete tetris::platform::<os>::Renderer behind the common
+//  tetris::frontend::Renderer).
 //  Game logic is the backend (libtetrisback); the Skia game loop and the
 //  common renderer are the frontend (libtetrisfront). This file only wires
 //  UI events into the frontend.
