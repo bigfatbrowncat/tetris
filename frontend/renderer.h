@@ -1,5 +1,5 @@
 // ============================================================================
-//  Renderer — the common, platform-agnostic part of the Skia renderer.
+//  Renderer — the game's platform-agnostic Skia renderer.
 //  ---------------------------------------------------------------------------
 //  Immediate-mode drawing on a per-frame SkSurface (Ganesh): one canvas
 //  clear, then the scene's quads (field artwork, brick gems, font-atlas
@@ -10,36 +10,31 @@
 //  This header (and frontend/renderer.cpp) owns everything that is identical
 //  on every platform: the scene construction (board, pieces, HUD), the quad
 //  format, the textures (field artwork, the brick/frame SVG raster cache,
-//  font atlas), the per-frame draw flow, and the screenshot file format. It
-//  only calls Skia (the cross-platform API) and the neutral ui/window.h C
-//  API — no platform conditionals, no OS APIs.
+//  font atlas), the per-frame draw flow, and the layout.
 //
-//  The platform-specific parts — creating the GrDirectContext for the
-//  platform's backend (Vulkan / GL-on-ANGLE / Metal), the render surface
-//  (the offscreen image, the ANGLE pbuffer, the CAMetalLayer drawable), the
-//  resize path, the frame handover, the present sync, the screenshot
-//  capture — are implemented by one subclass per platform, in the libgamewindow
-//  UI library's platform modules:
+//  The platform side — the GrDirectContext for the platform's backend
+//  (Vulkan / GL-on-ANGLE / Metal), the render surface (the offscreen image,
+//  the ANGLE pbuffer, the CAMetalLayer drawable), the resize path, the frame
+//  handover, the present sync, the screenshot capture — is the
+//  libgamewindow UI library's generic gamewindow::Renderer (ui/renderer.h),
+//  one implementation per platform:
 //
-//    libgamewindow/platform/cocoa/renderer.{h,mm}    tetris::platform::cocoa::Renderer
+//    libgamewindow/platform/cocoa/renderer.{h,mm}    gamewindow::platform::cocoa::Renderer
 //        Metal; Skia presents to the window (threaded mode).
-//    libgamewindow/platform/gtk/renderer.{h,cpp}     tetris::platform::gtk::Renderer
+//    libgamewindow/platform/gtk/renderer.{h,cpp}     gamewindow::platform::gtk::Renderer
 //        Headless Vulkan; the scene renders into an offscreen image that is
 //        exported as a dma-buf and blitted 1:1 by the GTK GL area.
-//    libgamewindow/platform/win32/renderer.{h,cpp}   tetris::platform::win32::Renderer
+//    libgamewindow/platform/win32/renderer.{h,cpp}   gamewindow::platform::win32::Renderer
 //        GL (GLES) on ANGLE over the UI layer's D3D11 device; the scene
 //        renders into the UI layer's scene texture (DirectComposition
 //        presentation).
 //
-//  Relationship: the platform renderers inherit this class and implement its
-//  protected platform hooks; the base class fixes the frame flow
-//  (init -> resize -> prepare view -> scene build -> draw -> frame ->
-//  handover). The platform's GrDirectContext (m_gr) and current render
-//  surface (m_surface) live in the base class: the platform hooks create
-//  them, the base draw flow and shutdown use them.
-//  tetris::frontend::createRenderer() — declared here, defined by the
-//  platform module for the build platform — constructs the concrete
-//  renderer.
+//  Relationship: this class OWNS one platform renderer
+//  (gamewindow::createRenderer()) and drives it — the frame flow is
+//  init -> resize -> prepare view -> scene build -> draw -> flush ->
+//  handover, with the platform hooks filling in the marked points. The
+//  dependency is one-way: the game depends on libgamewindow, never the
+//  other way around.
 // ============================================================================
 #pragma once
 
@@ -51,12 +46,11 @@
 #include <chrono>
 
 #include <SkCanvas.h>
-#include <SkSurface.h>
-#include <gpu/ganesh/GrDirectContext.h>
 #include <modules/svg/include/SkSVGDOM.h>
 
 #include "font.h"
 #include "tetris_backend.h"
+#include "ui/renderer.h"
 #include "ui/window.h"
 
 class SkSVGDOM;  // Skia's parsed SVG document (the brick/frame sources; the
@@ -105,17 +99,14 @@ struct Layout {
 class Renderer {
 public:
     Renderer();
-    // Virtual: TetrisFrontend holds this behind a unique_ptr, which deletes a
-    // DERIVED object (the platform renderer) — deleting through a non-virtual
-    // destructor is undefined behavior (-Wdelete-abstract-non-virtual-dtor).
-    virtual ~Renderer();
+    ~Renderer();
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
-    // Create the platform's GPU context (through the platform init hook,
-    // which stores the GrDirectContext in m_gr) on the given native window
-    // data (handle + platform type; offscreen flag on the Linux and
-    // Windows composition paths), and build the common textures.
+    // Create the platform's GPU context (through the libgamewindow platform
+    // renderer this class owns, gamewindow::createRenderer()) on the given
+    // native window data (handle + platform type; offscreen flag on the
+    // Linux and Windows composition paths), and build the common textures.
     bool init(const UiWindow* win);
 
     // Destroy resources and shut the GPU down.
@@ -136,10 +127,10 @@ public:
     void syncPresent();
     // Mark the NEXT render()/endFrame() as a synchronous resize frame (the UI
     // thread is blocked in repaintSynchronous waiting for exactly this frame
-    // to be presented). The platform hooks (m_syncResizeFrame, game thread
-    // only) then adapt: macOS moves the frame's present to the UI thread
-    // (uiPresentFrame) so it commits with the window's new bounds.
-    void setSyncResize(bool sync) { m_syncResizeFrame = sync; }
+    // to be presented). The platform renderer's hooks (m_syncResizeFrame,
+    // game thread only) then adapt: macOS moves the frame's present to the UI
+    // thread (uiPresentFrame) so it commits with the window's new bounds.
+    void setSyncResize(bool sync) { m_plat->setSyncResize(sync); }
     // Present the frame flushed by the preceding endFrame() FROM THE CALLER
     // (the UI thread). macOS synchronous resize: the frame's drawable is
     // presented inside the caller's CATransaction (the resize transaction),
@@ -148,77 +139,10 @@ public:
     // restore. Blocks until the game thread has flushed the frame (or there
     // was no drawable). No-op on the other platforms (their present already
     // lands with the frame).
-    virtual void uiPresentFrame() {}
+    void uiPresentFrame() { m_plat->uiPresentFrame(); }
 
     // Ask for a screenshot (via the platform's capture path).
     void requestScreenShot(const char* path);
-
-protected:
-    // ------------------------------------------------------------------------
-    //  Platform hooks, implemented by tetris::platform::<os>::Renderer.
-    //  The base class fixes the frame flow; the hooks fill in the platform's
-    //  behavior at the marked points of it.
-    // ------------------------------------------------------------------------
-    // Create the platform's GPU resources: the Vulkan instance/device (Linux)
-    // or the EGL/ANGLE stack over the UI layer's D3D11 device (Windows) or
-    // the Metal device/queue + CAMetalLayer (macOS), and the GrDirectContext
-    // (stored in m_gr). Return false when the renderer cannot start.
-    virtual bool platformInit(const UiWindow* win) = 0;
-    // Destroy the platform's GPU objects. Runs AFTER all of the base class's
-    // GPU images, m_surface and m_gr are released (their destructors and the
-    // GrDirectContext destructor flush and sync the outstanding GPU work on
-    // the platform's device, so the device must still be alive here).
-    virtual void platformShutdown() {}
-    // Runs BEFORE m_surface and m_gr are released. The GL backend needs the
-    // GL context current while the surface and the GrDirectContext are
-    // destroyed (their destructors issue GL calls); the other backends have
-    // nothing to do.
-    virtual void platformPreContextDestroy() {}
-    // The platform's resize path, before the first draw at the new size
-    // (the Linux scene image recreation; the Windows pbuffer re-creation;
-    // the Metal layer's drawableSize). The new render surface (m_surface)
-    // must exist when this returns true.
-    virtual bool platformResize(uint32_t w, uint32_t h) = 0;
-    // Per-frame view setup, before the draw (the Metal nextDrawable +
-    // surface wrap; the Windows GL context bind).
-    // Linux: nothing to do (the surface lives until the next resize and the
-    // Vulkan device needs no per-frame binding); Windows and macOS override.
-    virtual void platformPrepareView() {}
-    // After the draws: hand the rendered frame to the platform's
-    // presentation path (the dma-buf export on Linux; the GL unbind on
-    // Windows; a no-op when the platform presents to the surface directly
-    // — the macOS present happens in platformPresentFrame too: flush +
-    // present the drawable).
-    virtual void platformPresentFrame() {}
-    // Block until the frame submitted by the preceding endFrame() has been
-    // presented to the native surface (the Metal path commits an empty
-    // command buffer after the draws and waits for it; a no-op when the UI
-    // layer's present is the sync — the Linux blit, the Windows swap chain
-    // Present).
-    virtual void platformSyncPresent() {}
-    // The synchronous-resize hooks (setSyncResize / uiPresentFrame) are in
-    // the PUBLIC section above: the frontend (not the platform) drives them.
-    // m_syncResizeFrame (set by setSyncResize) is read by the platform hooks
-    // of the same frame (macOS: platformPresentFrame / platformSyncPresent).
-    // Screenshot capture: read the surface back and write the BMP. Overridden
-    // on Windows (the UI layer's scene-texture readback, the same texture
-    // Skia rendered into).
-    virtual void platformRequestScreenShot(const char* path);
-
-    // The size of the frame buffer as it currently is (the last successful
-    // resize); the hooks use it (e.g. for readbacks and the Metal surface
-    // wrap).
-    uint32_t lastW = 0, lastH = 0;
-
-    // The platform's GPU context (created in platformInit, released in
-    // shutdown) and the current render surface (created in platformResize /
-    // platformPrepareView, released on resize and in shutdown).
-    sk_sp<GrDirectContext> m_gr;
-    sk_sp<SkSurface> m_surface;
-    // Set by setSyncResize() (game thread, before the synchronous frame's
-    // render()/endFrame()) and consumed by the platform hooks of that same
-    // frame; cleared by the frontend afterwards.
-    bool m_syncResizeFrame = false;
 
 private:
     // --- scene construction (all from the Snapshot; defined in renderer.cpp)
@@ -387,6 +311,13 @@ private:
     // --- state ---------------------------------------------------------------
     bool ok = false;
 
+    // The platform renderer (libgamewindow, ui/renderer.h): owns the
+    // GrDirectContext and the render surface, implements the per-OS hooks
+    // (init / resize / prepareView / present / sync / screenshot); obtained
+    // from gamewindow::createRenderer() (one implementation per platform,
+    // linked from the gamewindow library).
+    std::unique_ptr<gamewindow::Renderer> m_plat;
+
     // Frame scene assembly: text/HUD (font atlas), the golden frames
     // (frame SVG texture), and the brick gems (per-color SVG textures —
     // locked cells, NEXT preview, falling piece); the passes use different
@@ -473,16 +404,5 @@ private:
     // the elapsed time — see glowFlicker).
     std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
 };
-
-// Write a 24-bit BMP from 4-byte pixels (RGBA premultiplied; the alpha is 255
-// everywhere, so premultiplied == straight); the screenshot file format,
-// shared by the base readback and the platform capture paths.
-void writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch,
-              const uint8_t* data, bool yflip, bool isBgra);
-
-// Implemented by exactly one platform module (platform/<os>/renderer.cpp or
-// renderer.mm); it constructs the concrete tetris::platform::<os>::Renderer
-// for the build platform.
-std::unique_ptr<Renderer> createRenderer();
 
 }  // namespace tetris::frontend

@@ -1,10 +1,10 @@
 // Windows renderer implementation (the platform hooks for the GL-on-ANGLE
-// composition path) + the tetris::frontend::createRenderer() definition.
+// composition path) + the gamewindow::createRenderer() definition.
 //
 // The frame handover (platformPresentFrame) is a no-op: Skia renders into
-// the UI layer's scene texture (the ANGLE pbuffer wraps it), the base
-// endFrame() flushes the draws, and the UI layer then blits the scene
-// texture to the swap chain's back buffer on the same D3D11 immediate
+// the UI layer's scene texture (the ANGLE pbuffer wraps it), the application
+// flushes the draws (gr()->flushAndSubmit()), and the UI layer then blits the
+// scene texture to the swap chain's back buffer on the same D3D11 immediate
 // context (same thread) and presents it — D3D11's command ordering is the
 // sync, the swap chain's Present is the present.
 #include "renderer.h"
@@ -30,7 +30,7 @@
 #include <memory>
 #include <vector>
 
-namespace tetris::platform::win32 {
+namespace gamewindow::platform::win32 {
 
 bool Renderer::platformInit(const UiWindow* win) {
     // Windows composition path: the UI layer owns the D3D11 device, the
@@ -201,12 +201,12 @@ void Renderer::platformRequestScreenShot(const char* path) {
     // (the blit copies it 1:1 to the back buffer, so it is exactly the
     // frame about to be presented). The texture is R8G8B8A8 — RGBA bytes,
     // not BGRA.
-    if (lastW > 0 && lastH > 0) {
-        std::vector<uint8_t> px((size_t)lastW * lastH * 4);
-        const int n = uiWindowReadBackbuffer(lastW, lastH, px.data(), (uint32_t)px.size());
+    if (m_lastW > 0 && m_lastH > 0) {
+        std::vector<uint8_t> px((size_t)m_lastW * m_lastH * 4);
+        const int n = uiWindowReadBackbuffer(m_lastW, m_lastH, px.data(), (uint32_t)px.size());
         if (n > 0)
-            frontend::writeBmp(path, lastW, lastH, (uint32_t)(lastW * 4), px.data(),
-                               /*yflip=*/false, /*isBgra=*/false);
+            writeBmp(path, m_lastW, m_lastH, (uint32_t)(m_lastW * 4), px.data(),
+                     /*yflip=*/false, /*isBgra=*/false);
     }
 }
 
@@ -282,11 +282,11 @@ bool Renderer::makeSceneSurface(uint32_t w, uint32_t h, ID3D11RenderTargetView* 
     return this->makeScenePbuffer(rtv) && this->wrapSceneSurface(w, h);
 }
 
-}  // namespace tetris::platform::win32
+}  // namespace gamewindow::platform::win32
 
-namespace tetris::frontend {
+namespace gamewindow {
 // The platform module's factory: constructs this platform's renderer.
 std::unique_ptr<Renderer> createRenderer() {
     return std::make_unique<platform::win32::Renderer>();
 }
-}  // namespace tetris::frontend
+}  // namespace gamewindow

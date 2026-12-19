@@ -6,13 +6,18 @@
 #  the repo root and links this library:
 #
 #    ui/window.h               platform-neutral window/input C API
+#    ui/renderer.h             platform-neutral renderer interface
+#                              (gamewindow::Renderer: the per-OS GPU context /
+#                              render surface / frame handover hooks the
+#                              application drives) + the screenshot BMP
+#                              writer + the createRenderer() factory
 #    platform/cocoa/           Cocoa window + input (window.mm) and the
-#                              Skia Metal renderer hooks (renderer.mm)
+#                              Skia Metal renderer (renderer.mm)
 #    platform/gtk/             GTK4 window + input (window.cpp) and the
-#                              Skia Vulkan (headless) renderer hooks
+#                              Skia Vulkan (headless) renderer
 #                              (renderer.cpp)
 #    platform/win32/           Win32+DComp+D3D11 window + input (window.cpp)
-#                              and the Skia GL/ANGLE renderer hooks
+#                              and the Skia GL/ANGLE renderer
 #                              (renderer.cpp)
 #    third-party/skia-world/   Skia static libraries, built on demand by its
 #                              build.py (see the Skia section below);
@@ -33,19 +38,19 @@
 #
 #  Skia is the common drawing component; only its initialization is
 #  platform-specific. Each platform module's renderer.{h,cpp,mm}
-#  (tetris::platform::<os>::Renderer) is exactly that initialization: it
-#  creates the GrDirectContext for the platform's backend (Vulkan / GL-on-
-#  ANGLE / Metal), wraps the render surface, and hands the rendered frames
-#  over to the window's presentation path. The game's common renderer
-#  (frontend/renderer.{h,cpp} in the repo root) only uses the cross-platform
-#  Skia API on top of it.
+#  (gamewindow::platform::<os>::Renderer) is exactly that initialization: it
+#  implements the generic ui/renderer.h interface (gamewindow::Renderer) —
+#  creating the GrDirectContext for the platform's backend (Vulkan / GL-on-
+#  ANGLE / Metal), wrapping the render surface, and handing the rendered
+#  frames over to the window's presentation path — plus the
+#  gamewindow::createRenderer() factory for this platform. The application's
+#  renderer (e.g. the Tetris frontend's frontend/renderer.{h,cpp}) drives it
+#  through the cross-platform Skia API; the library knows nothing about the
+#  application's content.
 #
-#  Coupling note: the platform renderer hooks subclass the game's common
-#  tetris::frontend::Renderer (the frame flow lives in the base class, the
-#  platform hooks fill in its marked points), so this library's renderer
-#  sources include the game's frontend/ + backend/ headers (the PRIVATE
-#  includes below). The library's public surface — ui/window.h plus the Skia
-#  includes and libraries — stays free of game headers.
+#  Dependency direction: the application depends on this library, never the
+#  other way around — no game headers, no game symbols, nothing but the
+#  generic ui/window.h C API and the ui/renderer.h interface in the sources.
 #
 #  Build: from the repo root (add_subdirectory); the root project sets the
 #  C++ standard and the MSVC flags. The renderer threading contract follows
@@ -229,22 +234,20 @@ endif()
 
 # ----------------------------------------------------------------------------
 #  gamewindow — the UI static library (libgamewindow.a): the window/input
-#  implementation of ui/window.h + the per-OS Skia renderer hooks.
+#  implementation of ui/window.h + the per-OS renderer implementation of
+#  ui/renderer.h.
 # ----------------------------------------------------------------------------
 add_library(gamewindow STATIC
+    ui/renderer.cpp
     ${UI_SOURCES}
     ${RENDERER_SOURCES})
 target_include_directories(gamewindow PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR} # ui/window.h etc.
+    ${CMAKE_CURRENT_SOURCE_DIR} # ui/window.h, ui/renderer.h etc.
     ${SKIA_ROOT}/include        # Skia public headers (<gpu/...>, <core/...>,
                                 #  <codec/...>)
     ${SKIA_ROOT}/include/core   # flat public headers (<SkSurface.h>, ...)
     ${SKIA_ROOT}                # Skia headers include each other as "include/..."
     ${EXTRA_INCLUDES})          # platform extras (Linux: the vulkan.h dir)
-target_include_directories(gamewindow PRIVATE
-    ${PROJECT_SOURCE_DIR}          # frontend/renderer.h — the common renderer
-                                   # the platform hooks subclass
-    ${PROJECT_SOURCE_DIR}/backend) # tetris_backend.h (included by it)
 if(WIN32)
     # ANGLE's headers (EGL/egl.h, EGL/eglext_angle.h, KHR/khrplatform.h) —
     # the same include dir the skia-world build used for ANGLE. EGLAPI=

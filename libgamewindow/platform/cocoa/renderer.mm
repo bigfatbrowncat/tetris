@@ -1,16 +1,16 @@
 // macOS renderer implementation (the platform hooks for Metal) + the
-// tetris::frontend::createRenderer() definition.
+// gamewindow::createRenderer() definition.
 //
-// Presentation: the base endFrame() flushes the draws — on Metal the flush
-// commits Skia's draw command buffer on the shared command queue — and then
-// platformPresentFrame commits a second, empty command buffer after it and
-// presents the drawable from ITS completion handler (serial queue: it runs
-// after the draws). syncPresent (the UI thread's synchronous repaint on
-// resize) commits an empty command buffer and waits for it; the present may
-// land marginally after the wait — the layer's PERMANENT ResizeAspect
-// contents gravity makes a late present a centered, letterboxed fit of the
-// previous frame (the window background fills the bars), never a
-// corner-pinned one.
+// Presentation: the application flushes the draws (gr()->flushAndSubmit()) —
+// on Metal the flush commits Skia's draw command buffer on the shared command
+// queue — and platformPresentFrame then commits a second, empty command
+// buffer after it and presents the drawable from ITS completion handler
+// (serial queue: it runs after the draws). syncPresent (the UI thread's
+// synchronous repaint on resize) commits an empty command buffer and waits
+// for it; the present may land marginally after the wait — the layer's
+// PERMANENT ResizeAspect contents gravity makes a late present a centered,
+// letterboxed fit of the previous frame (the window background fills the
+// bars), never a corner-pinned one.
 //
 // macOS 26 / Metal 4: the command-queue class (AGXG17XFamilyCommandQueue)
 // no longer implements addCompletedHandler: / waitUntilCompleted: — only
@@ -39,7 +39,7 @@
 #include <memory>
 #include <vector>
 
-namespace tetris::platform::cocoa {
+namespace gamewindow::platform::cocoa {
 
 bool Renderer::platformInit(const UiWindow* win) {
     // Direct-presentation path: the UI layer's window (win->nwh) is the
@@ -185,7 +185,7 @@ void Renderer::platformPrepareView() {
     GrMtlTextureInfo info;
     info.fTexture.retain((__bridge GrMTLHandle)m_drawable.texture);
     const GrBackendRenderTarget rt =
-            GrBackendRenderTargets::MakeMtl((int)lastW, (int)lastH, info);
+            GrBackendRenderTargets::MakeMtl((int)m_lastW, (int)m_lastH, info);
     // kBGRA_8888, not kN32: both are BGRA8888 in memory, but in this Skia
     // they are distinct color types and the Metal caps table for
     // MTLPixelFormatBGRA8Unorm only lists kBGRA_8888 (and kBGR_888x) as
@@ -202,7 +202,7 @@ void Renderer::platformPrepareView() {
             s_wrapFailedLogged = true;
             fprintf(stderr, "[tetris] WrapBackendRenderTarget null "
                     "(lastW=%u lastH=%u, texture size=%lux%lu, abandoned=%d)\n",
-                    lastW, lastH,
+                    m_lastW, m_lastH,
                     (unsigned long)m_drawable.texture.width,
                     (unsigned long)m_drawable.texture.height,
                     m_gr ? (int)m_gr->abandoned() : -1);
@@ -480,15 +480,15 @@ void Renderer::platformRequestScreenShot(const char* path) {
     [buf release];
     // The drawable texture is B,G,R,A bytes and the scene is opaque (alpha
     // 255 everywhere), so write the 24-bit BGR BMP straight from it.
-    tetris::frontend::writeBmp(path, w, h, w * 4, px.data(),
-                               /*yflip=*/false, /*isBgra=*/true);
+    gamewindow::writeBmp(path, w, h, w * 4, px.data(),
+                         /*yflip=*/false, /*isBgra=*/true);
 }
 
-}  // namespace tetris::platform::cocoa
+}  // namespace gamewindow::platform::cocoa
 
-namespace tetris::frontend {
+namespace gamewindow {
 // The platform module's factory: constructs this platform's renderer.
 std::unique_ptr<Renderer> createRenderer() {
     return std::make_unique<platform::cocoa::Renderer>();
 }
-}  // namespace tetris::frontend
+}  // namespace gamewindow

@@ -1,14 +1,16 @@
-// Renderer implementation (Skia): the common, platform-agnostic part — the
+// Renderer implementation (Skia): the game's platform-agnostic renderer — the
 // scene construction and the per-frame draw flow. All drawing is immediate-
 // mode on a per-frame SkSurface (Ganesh): one canvas clear, then the scene's
 // quads as drawRects with a per-quad UV-mapped shader modulated by a color.
 // The platform-specific parts (the GrDirectContext for the platform's backend
 // (Vulkan / GL-on-ANGLE / Metal), the render surface, the resize path, the
 // frame handover, the present sync, the screenshot capture) live in the
-// platform modules:
-//   platform/cocoa/renderer.mm    Metal
-//   platform/gtk/renderer.cpp     headless Vulkan (offscreen, dma-buf export)
-//   platform/win32/renderer.cpp   GL (GLES) on ANGLE over the UI's D3D11
+// libgamewindow UI library (gamewindow::Renderer, ui/renderer.h), one
+// implementation per platform:
+//   libgamewindow/platform/cocoa/renderer.mm    Metal
+//   libgamewindow/platform/gtk/renderer.cpp     headless Vulkan (offscreen, dma-buf export)
+//   libgamewindow/platform/win32/renderer.cpp   GL (GLES) on ANGLE over the UI's D3D11
+// This class owns one of them (gamewindow::createRenderer()) and drives it.
 #include "renderer.h"
 
 #include "font.h"
@@ -345,64 +347,11 @@ float digitToneCurve(const float* tab, float v) {
 
 }  // namespace
 
-// Screenshot: 4-byte pixels (RGBA premultiplied; the alpha is 255 everywhere,
-// so premultiplied == straight); we write a 24-bit BMP (B G R order).
-void writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch,
-              const uint8_t* data, bool yflip, bool isBgra) {
-    uint32_t rowBytes = w * 3;
-    uint32_t pad = (4 - (rowBytes % 4)) % 4;
-    uint32_t stride = rowBytes + pad;
-    uint32_t dataSize = stride * h;
-    FILE* f = fopen(path, "wb");
-    if (!f) { fprintf(stderr, "[tetris] cannot open %s for writing\n", path); return; }
-
-    auto w16 = [&](uint16_t v) { fwrite(&v, 2, 1, f); };
-    auto w32 = [&](uint32_t v) { fwrite(&v, 4, 1, f); };
-
-    // 14-byte file header
-    fputc('B', f); fputc('M', f);
-    w32(54 + dataSize);   // file size
-    w16(0); w16(0);       // reserved
-    w32(54);              // offset to pixel data
-    // 40-byte DIB header (BITMAPINFOHEADER)
-    w32(40);              // header size
-    int32_t iw = (int32_t)w; w32((uint32_t)iw);
-    int32_t ih = (int32_t)h; w32((uint32_t)ih);  // positive = bottom-up
-    w16(1);               // planes
-    w16(24);              // bits per pixel
-    w32(0);               // compression (BI_RGB)
-    w32(dataSize);        // image size
-    w32(2835); w32(2835); // ~72 dpi
-    w32(0); w32(0);       // palette sizes
-
-    std::vector<uint8_t> row(stride, 0);
-    for (uint32_t bmpRow = 0; bmpRow < h; bmpRow++) {
-        // bottom-up BMP: row 0 is the image bottom
-        uint32_t srcRow = yflip ? bmpRow : (h - 1 - bmpRow);
-        const uint8_t* src = data + (size_t)srcRow * pitch;
-        for (uint32_t x = 0; x < w; x++) {
-            const uint8_t* p = src + (size_t)x * 4;
-            if (isBgra) {  // p = B G R A
-                row[x * 3 + 0] = p[0];
-                row[x * 3 + 1] = p[1];
-                row[x * 3 + 2] = p[2];
-            } else {  // p = R G B A
-                row[x * 3 + 0] = p[2];
-                row[x * 3 + 1] = p[1];
-                row[x * 3 + 2] = p[0];
-            }
-        }
-        fwrite(row.data(), 1, stride, f);
-    }
-    fclose(f);
-    fprintf(stderr, "[tetris] saved screenshot %ux%u -> %s\n", w, h, path);
-}
-
-Renderer::Renderer() {}
+Renderer::Renderer() : m_plat(gamewindow::createRenderer()) {}
 Renderer::~Renderer() {}
 
 bool Renderer::init(const UiWindow* win) {
-    if (!platformInit(win)) return false;
+    if (!m_plat->platformInit(win)) return false;
 
     // Font atlas: build the 128x72 RGBA8 (white glyphs + white strip) into a
     // CPU buffer, then upload it as a raster SkImage. The glyphs are either
@@ -431,13 +380,13 @@ void Renderer::shutdown() {
     // The GL backend needs its context current while the GPU resources and
     // the GrDirectContext are destroyed (their destructors issue GL calls);
     // the other backends have nothing to do here.
-    platformPreContextDestroy();
+    m_plat->platformPreContextDestroy();
     // Release every GPU-backed image first: each one holds a reference to the
     // GrDirectContext's image context, and unref'ing the last one destroys the
     // context — whose destructor flushes and submits outstanding GPU work on
-    // the platform device. If any image outlived platformShutdown() (which
-    // destroys the VkDevice/VkInstance), that final unref in ~Renderer would
-    // submit on a dead device and crash. Releasing them here keeps the
+    // the platform device. If any image outlived the platform's shutdown
+    // (which destroys the VkDevice/VkInstance), that final unref in ~Renderer
+    // would submit on a dead device and crash. Releasing them here keeps the
     // context (and the device) alive through the whole teardown.
     m_glowPiece.mask = nullptr;
     m_glowNext.mask = nullptr;
@@ -450,21 +399,23 @@ void Renderer::shutdown() {
     m_glowBoxImgNext = nullptr;
     m_sparkleImgs.clear();
     // Then the render surface (it holds backend views into the platform's
-    // resources), the GrDirectContext (its destructor flushes and syncs the
-    // outstanding GPU work on the platform device, which is still alive), and
-    // finally the platform's own objects.
-    m_surface.reset();
-    m_gr.reset();
-    platformShutdown();
+    // resources) and the GrDirectContext (its destructor flushes and syncs
+    // the outstanding GPU work on the platform device, which is still
+    // alive), and finally the platform's own objects.
+    m_plat->releaseContext();
+    m_plat->platformShutdown();
     ok = false;
 }
 
 bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph) {
     if (!ok || pw == 0 || ph == 0) return false;
-    if (pw != lastW || ph != lastH) {
-        if (!platformResize(pw, ph)) return false;
-        lastW = pw;
-        lastH = ph;
+    // The platform renderer tracks the size: resize() runs platformResize
+    // only when (pw, ph) differs from the last successful size (1 = resized
+    // now, 0 = unchanged, -1 = failed — the frame is then skipped and the
+    // next frame retries).
+    const int resized = m_plat->resize(pw, ph);
+    if (resized < 0) return false;
+    if (resized > 0) {
         // The board cell's pixel size changed with the window: re-rasterize
         // the brick/frame SVGs into the texture cache (a no-op between sizes
         // — the cached textures are reused every frame).
@@ -486,11 +437,12 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     buildScene(L, s, grow, scale);
 
     // Per-frame view setup (the Metal nextDrawable + surface wrap; the GL
-    // context bind). Must run before the canvas is obtained: it (re)creates
-    // m_surface.
-    platformPrepareView();
-    if (!m_surface) return false;
-    SkCanvas* canvas = m_surface->getCanvas();
+    // context bind). Must run before the canvas is obtained: on the platforms
+    // that wrap a per-frame drawable it (re)creates the surface.
+    m_plat->platformPrepareView();
+    SkSurface* surface = m_plat->surface();
+    if (!surface) return false;
+    SkCanvas* canvas = surface->getCanvas();
 
     // Clear to the background (the same 0x101018 as the window bg / GTK CSS).
     canvas->drawColor(SkColorSetARGB(0xFF, 0x10, 0x10, 0x18), SkBlendMode::kSrc);
@@ -683,57 +635,30 @@ void Renderer::endFrame() {
     // (and its dma-buf) updated once per ~100 frames instead of every frame.
     static uint32_t s_endFrameCount = 0;
     static bool s_abandonedLogged = false;
-    if (m_gr) {
-        auto fr = m_gr->flushAndSubmit();
+    if (GrDirectContext* gr = m_plat->gr()) {
+        auto fr = gr->flushAndSubmit();
         ++s_endFrameCount;
         if (!fr.fSuccess) {
             fprintf(stderr, "[tetris] endFrame #%u: flushAndSubmit FAILED\n",
                     s_endFrameCount);
         }
-        if (m_gr->abandoned() && !s_abandonedLogged) {
+        if (gr->abandoned() && !s_abandonedLogged) {
             s_abandonedLogged = true;
             fprintf(stderr, "[tetris] endFrame #%u: context ABANDONED\n",
                     s_endFrameCount);
         }
     }
-    platformPresentFrame();
+    m_plat->platformPresentFrame();
 }
 
 void Renderer::syncPresent() {
     if (!ok) return;
-    platformSyncPresent();
+    m_plat->platformSyncPresent();
 }
 
 void Renderer::requestScreenShot(const char* path) {
     if (!ok) return;
-    platformRequestScreenShot(path);
-}
-
-void Renderer::platformRequestScreenShot(const char* path) {
-    // Default capture: read the surface back through Skia. Correct for the
-    // offscreen-image platforms (headless Vulkan on Linux). The Metal
-    // platform OVERRIDES this — reading the drawable render target through
-    // Skia's readPixels flushes it through the drawing manager, and any
-    // failure there abandons the whole GrDirectContext (black screen after),
-    // so Metal reads its drawable texture back with its own blit instead.
-    if (!m_surface) { fprintf(stderr, "[tetris] screenshot: no surface\n"); return; }
-    sk_sp<SkImage> snap = m_surface->makeImageSnapshot();
-    if (!snap) { fprintf(stderr, "[tetris] screenshot: makeImageSnapshot() null\n"); return; }
-    SkImageInfo info = snap->imageInfo();
-    std::vector<uint8_t> px((size_t)info.width() * info.height() * 4);
-    if (!snap->readPixels(info, px.data(), info.minRowBytes(), 0, 0)) {
-        fprintf(stderr, "[tetris] screenshot: readPixels failed\n");
-        return;
-    }
-    // The readback arrives with R and B swapped relative to the rendered
-    // frame on this platform: swapping them back here is what makes the
-    // saved BMP match what the window shows.
-    for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
-    // kBGRA_8888 and kN32 are both B,G,R,A bytes on little-endian.
-    const bool bgra = info.colorType() == kBGRA_8888_SkColorType ||
-                      info.colorType() == kN32_SkColorType;
-    writeBmp(path, (uint32_t)info.width(), (uint32_t)info.height(),
-             (uint32_t)info.width() * 4, px.data(), /*yflip=*/false, /*isBgra=*/bgra);
+    m_plat->platformRequestScreenShot(path);
 }
 
 // y0 = bottom, y1 = top (world y grows up). v grows down in the texture.
@@ -1127,7 +1052,7 @@ void Renderer::loadFieldImage() {
             // (it uploads lazily without mips; bilinear still works).
             const char* mips = "raster (mip upload failed)";
             if (sk_sp<SkImage> mip = SkImages::TextureFromImage(
-                    m_gr.get(), m_fieldTex.get(), skgpu::Mipmapped::kYes)) {
+                    m_plat->gr(), m_fieldTex.get(), skgpu::Mipmapped::kYes)) {
                 m_fieldTex = std::move(mip);
                 mips = "mipmapped";
             }
@@ -1353,7 +1278,7 @@ void Renderer::rasterizeDigits() {
         // Upload with a mip chain (like the field image); keep the raster
         // image when the mipmap upload fails.
         if (sk_sp<SkImage> mip = SkImages::TextureFromImage(
-                m_gr.get(), img.get(), skgpu::Mipmapped::kYes)) {
+                m_plat->gr(), img.get(), skgpu::Mipmapped::kYes)) {
             img = std::move(mip);
         }
         m_digitImgs[d] = std::move(img);

@@ -1,6 +1,6 @@
 // TetrisFrontend implementation: game loop over TetrisBackend + Renderer.
-// Platform-agnostic: the concrete Renderer is provided by the libgamewindow
-// platform module (createRenderer, see frontend/renderer.h).
+// Platform-agnostic: the Renderer drives the libgamewindow platform renderer
+// (gamewindow::createRenderer, see frontend/renderer.h).
 #include "tetris_frontend.h"
 
 #include "renderer.h"
@@ -8,11 +8,12 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 
 namespace tetris::frontend {
 
-TetrisFrontend::TetrisFrontend() : m_renderer(createRenderer()) {}
+TetrisFrontend::TetrisFrontend() : m_renderer(std::make_unique<Renderer>()) {}
 TetrisFrontend::~TetrisFrontend() {}
 
 void TetrisFrontend::pushKey(TetrisBackend::Key k, bool down) {

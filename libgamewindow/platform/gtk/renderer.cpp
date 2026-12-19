@@ -1,13 +1,13 @@
 // Linux renderer implementation: headless Skia (Ganesh, Vulkan backend) +
-// dma-buf frame export (the platform hooks for tetris::frontend::Renderer)
-// + the tetris::frontend::createRenderer() definition for this platform.
+// dma-buf frame export (the platform hooks for gamewindow::Renderer)
+// + the gamewindow::createRenderer() definition for this platform.
 //
 // The frame handover (platformPresentFrame) is the whole present path: the
-// draws are flushed by the base endFrame(), the queue is waited idle (the
-// dma-buf must contain a finished frame), the scene image's memory is
-// exported as a dma-buf (vkGetMemoryFdKHR) and handed to the UI layer
-// (uiWindowSetFrameImage), which imports it into the GL area's GLES2 context
-// and blits it 1:1. The blit IS the present — no sync after it.
+// draws are flushed by the application (gr()->flushAndSubmit()), the queue is
+// waited idle (the dma-buf must contain a finished frame), the scene image's
+// memory is exported as a dma-buf (vkGetMemoryFdKHR) and handed to the UI
+// layer (uiWindowSetFrameImage), which imports it into the GL area's GLES2
+// context and blits it 1:1. The blit IS the present — no sync after it.
 #include "renderer.h"
 
 #include "ui/window.h"
@@ -28,7 +28,7 @@
 #include <vector>
 
 
-namespace tetris::platform::gtk {
+namespace gamewindow::platform::gtk {
 
 namespace {
 
@@ -553,12 +553,12 @@ void Renderer::platformPresentFrame() {
     }
 }
 
-}  // namespace tetris::platform::gtk
+}  // namespace gamewindow::platform::gtk
 
-namespace tetris::frontend {
+namespace gamewindow {
 
 std::unique_ptr<Renderer> createRenderer() {
     return std::make_unique<platform::gtk::Renderer>();
 }
 
-}  // namespace tetris::frontend
+}  // namespace gamewindow

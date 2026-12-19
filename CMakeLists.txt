@@ -27,12 +27,14 @@
 #      main.cpp      the executable — wires UI events into the frontend
 #      tests/        standalone backend tests (no UI/OS deps) -> test_das
 #
-#  The renderer is split the same way: the common part (scene construction,
-#  draw flow — tetris::frontend::Renderer) lives in frontend/, and
-#  libgamewindow's platform module adds a renderer.cpp/.mm
-#  (tetris::platform::<os>::Renderer) that implements the platform hooks
-#  (the per-OS GrDirectContext / render surface / frame handover) and the
-#  createRenderer() factory.
+#  The renderer is split the same way: libgamewindow provides the generic
+#  platform renderer interface (ui/renderer.h — gamewindow::Renderer: the
+#  per-OS GrDirectContext / render surface / frame handover, one
+#  implementation per platform in platform/<os>/renderer.*, plus the
+#  createRenderer() factory), and the game's frontend/renderer.{h,cpp}
+#  (tetris::frontend::Renderer) owns one of those and drives it — the scene
+#  construction and the draw flow. The dependency is one-way: tetrisfront
+#  depends on gamewindow, never the other way around.
 #
 #  Build:
 #    cmake -S . -B build
@@ -98,11 +100,11 @@ target_include_directories(tetrisback PUBLIC
     ${PROJECT_SOURCE_DIR}/backend)
 
 # ----------------------------------------------------------------------------
-#  tetrisfront — the game's common Skia scene renderer + game loop. The
-#  renderer only uses the cross-platform Skia API; the per-OS GPU/surface
-#  setup and the presentation live in libgamewindow's platform renderer
-#  hooks, which subclass this class and provide the createRenderer()
-#  factory (linked from gamewindow).
+#  tetrisfront — the game's platform-agnostic Skia scene renderer + game loop.
+#  The renderer drives the libgamewindow platform renderer (gamewindow::
+#  Renderer, ui/renderer.h) through the cross-platform Skia API; the per-OS
+#  GPU/surface setup and the presentation live in libgamewindow's platform
+#  renderers, constructed by the gamewindow::createRenderer() factory.
 # ----------------------------------------------------------------------------
 add_library(tetrisfront STATIC
     frontend/renderer.cpp
@@ -115,17 +117,12 @@ target_link_libraries(tetrisfront PUBLIC
     gamewindow)   # ui/window.h + the Skia includes/libraries
 
 # ----------------------------------------------------------------------------
-#  tetris — executable (main.cpp; the window + Skia platform layer is
+#  tetris — executable (main.cpp; the window + platform renderer is
 #  gamewindow, the game renderer + loop is tetrisfront).
 #
-#  tetrisfront and gamewindow are mutually referencing static libraries: the
-#  game frontend calls createRenderer() (defined by gamewindow's platform
-#  renderer hooks), and those hooks call the base tetris::frontend::Renderer
-#  methods + writeBmp (defined by tetrisfront). Listing tetrisfront before
-#  gamewindow resolves the cycle on all three linkers (each pulls the
-#  other's members for the symbols still undefined when it is scanned); the
-#  circularity between the Skia static libraries themselves is handled in
-#  libgamewindow/CMakeLists.txt (a linker group where the linker has one).
+#  A plain one-way dependency: tetrisfront uses gamewindow's ui/window.h C
+#  API and its gamewindow::Renderer interface (createRenderer factory);
+#  gamewindow knows nothing about the game.
 # ----------------------------------------------------------------------------
 add_executable(tetris main.cpp)
 target_link_libraries(tetris PRIVATE

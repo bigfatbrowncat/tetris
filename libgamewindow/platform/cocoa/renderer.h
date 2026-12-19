@@ -1,5 +1,5 @@
 // ============================================================================
-//  macOS renderer — the platform part of tetris::frontend::Renderer.
+//  macOS renderer — the platform part of gamewindow::Renderer.
 //  ---------------------------------------------------------------------------
 //  Metal: the renderer owns the command queue and presents to the window
 //  directly (threaded mode: the game thread owns the renderer —
@@ -25,12 +25,12 @@
 //  Per frame (platformPrepareView): the layer's next drawable is acquired
 //  (triple-buffered) and its texture is wrapped as the Skia render surface
 //  (kBGRA_8888 == BGRA8888 in memory on little-endian == the layer's
-//  MTLPixelFormatBGRA8Unorm). Draw (the base class). endFrame: Skia's
-//  flushAndSubmit() commits the draw command buffer on the shared queue;
-//  the drawable is presented via [cb presentDrawable:] on the NEXT command
-//  buffer on the serial queue (platformPresentFrame) — the present runs
-//  when that buffer is scheduled, i.e. after the draws, lock-stepped with
-//  WindowServer (the same pattern as Skia's tools/window
+//  MTLPixelFormatBGRA8Unorm). The application draws into it. End of frame:
+//  Skia's flushAndSubmit() commits the draw command buffer on the shared
+//  queue; the drawable is presented via [cb presentDrawable:] on the NEXT
+//  command buffer on the serial queue (platformPresentFrame) — the present
+//  runs when that buffer is scheduled, i.e. after the draws, lock-stepped
+//  with WindowServer (the same pattern as Skia's tools/window
 //  MetalWindowContext). (macOS 26 / Metal 4: the queue class no longer
 //  implements addCompletedHandler: / waitUntilCompleted: — only command
 //  buffers do; all completion sync goes through them.)
@@ -45,9 +45,10 @@
 //  after the bounds change — the one-frame "old content at the new size"
 //  flicker on zoom/restore.
 //
-//  The scene construction and the draw flow are the base class
-//  (frontend/renderer.{h,cpp}); this file implements only the platform hooks
-//  and the frontend's createRenderer() factory for this platform.
+//  The scene construction and the draw flow are the application's (the base
+//  class, ui/renderer.h, only owns the GPU context / render surface
+//  lifecycle); this file implements only the platform hooks and the
+//  gamewindow::createRenderer() factory for this platform.
 // ============================================================================
 #pragma once
 
@@ -57,11 +58,11 @@
 #include <condition_variable>
 #include <mutex>
 
-#include "frontend/renderer.h"
+#include "ui/renderer.h"
 
-namespace tetris::platform::cocoa {
+namespace gamewindow::platform::cocoa {
 
-class Renderer : public tetris::frontend::Renderer {
+class Renderer : public gamewindow::Renderer {
 private:
     bool platformInit(const UiWindow* win) override;
     void platformShutdown() override;
@@ -116,4 +117,4 @@ private:
     bool                m_syncDone     = false;  // UI has presented (or nothing to present)
 };
 
-}  // namespace tetris::platform::cocoa
+}  // namespace gamewindow::platform::cocoa

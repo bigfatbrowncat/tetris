@@ -1,5 +1,5 @@
 // ============================================================================
-//  Linux renderer — the platform part of tetris::frontend::Renderer.
+//  Linux renderer — the platform part of gamewindow::Renderer.
 //  ---------------------------------------------------------------------------
 //  Offscreen path: Skia (Ganesh, Vulkan backend) runs headless — no window
 //  surface. The scene renders into an app-created VkImage (TILING_LINEAR,
@@ -25,9 +25,10 @@
 //  the present, so there is no extra present sync (platformSyncPresent stays
 //  the base default: a no-op).
 //
-//  The scene construction and the draw flow are the base class
-//  (frontend/renderer.{h,cpp}); this file implements only the platform hooks
-//  and the frontend's createRenderer() factory for this platform.
+//  The scene construction and the draw flow are the application's (the base
+//  class, ui/renderer.h, only owns the GPU context / render surface
+//  lifecycle); this file implements only the platform hooks and the
+//  gamewindow::createRenderer() factory for this platform.
 // ============================================================================
 #pragma once
 
@@ -35,11 +36,11 @@
 
 #include <gpu/vk/VulkanMemoryAllocator.h>
 
-#include "frontend/renderer.h"
+#include "ui/renderer.h"
 
-namespace tetris::platform::gtk {
+namespace gamewindow::platform::gtk {
 
-class Renderer : public tetris::frontend::Renderer {
+class Renderer : public gamewindow::Renderer {
 private:
     bool platformInit(const UiWindow*) override;
     void platformShutdown() override;
@@ -74,4 +75,4 @@ private:
     uint32_t       m_scenePitch = 0;   // row pitch of the scene image (dma-buf plane 0)
 };
 
-}  // namespace tetris::platform::gtk
+}  // namespace gamewindow::platform::gtk

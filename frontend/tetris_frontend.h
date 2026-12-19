@@ -17,9 +17,10 @@
 //  and a small mutex-guarded key queue.
 //
 //  This class is platform-agnostic: all the platform-specific rendering
-//  lives in the platform modules (platform/<os>/renderer.{h,cpp}, which
-//  provide the concrete tetris::platform::<os>::Renderer behind the
-//  common tetris::frontend::Renderer, see frontend/renderer.h).
+//  lives in the libgamewindow UI library (platform/<os>/renderer.*, which
+//  provide the concrete gamewindow::platform::<os>::Renderer behind the
+//  generic gamewindow::Renderer interface that the game's Renderer
+//  (frontend/renderer.h) owns and drives).
 // ============================================================================
 #pragma once
 

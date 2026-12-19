@@ -1,5 +1,5 @@
 // ============================================================================
-//  Windows renderer — the platform part of tetris::frontend::Renderer.
+//  Windows renderer — the platform part of gamewindow::Renderer.
 //  ---------------------------------------------------------------------------
 //  GL (GLES) on ANGLE over the UI layer's D3D11 device: the UI layer
 //  (platform/win32/window.cpp) owns the D3D11 device, the composition swap
@@ -19,13 +19,14 @@
 //  context Ganesh: draws submit inline on the caller), driven from the
 //  message pump once per displayed frame, exactly like the Linux path.
 //
-//  The scene construction and the draw flow are the base class
-//  (frontend/renderer.{h,cpp}); this file implements only the platform hooks
-//  and the frontend's createRenderer() factory for this platform.
+//  The scene construction and the draw flow are the application's (the base
+//  class, ui/renderer.h, only owns the GPU context / render surface
+//  lifecycle); this file implements only the platform hooks and the
+//  gamewindow::createRenderer() factory for this platform.
 // ============================================================================
 #pragma once
 
-#include "frontend/renderer.h"
+#include "ui/renderer.h"
 
 // Declare the EGL/ANGLE extension entry points (eglCreateDeviceANGLE,
 // eglReleaseDeviceANGLE, ...) as real prototypes: eglext_angle.h emits them
@@ -39,9 +40,9 @@
 
 #include <d3d11.h>
 
-namespace tetris::platform::win32 {
+namespace gamewindow::platform::win32 {
 
-class Renderer : public tetris::frontend::Renderer {
+class Renderer : public gamewindow::Renderer {
 private:
     bool platformInit(const UiWindow* win) override;
     void platformShutdown() override;
@@ -84,4 +85,4 @@ private:
     ID3D11Texture2D* m_sceneTex = nullptr;
 };
 
-}  // namespace tetris::platform::win32
+}  // namespace gamewindow::platform::win32
