@@ -383,11 +383,12 @@ bool Renderer::platformInit(const UiWindow* win) {
 }
 
 void Renderer::platformShutdown() {
-    // The base already released m_surface (it only borrowed the scene image)
-    // and m_gr (whose destructor finished the outstanding GPU work on this
-    // device and dropped its reference to the allocator). What remains: the
-    // scene image + memory, the allocator's remaining allocations, and the
-    // Vulkan stack itself.
+    // The base already released all of its GPU images (they held references
+    // to this device's GrDirectContext), m_surface (it only borrowed the
+    // scene image) and m_gr (whose destructor finished the outstanding GPU
+    // work on this device and dropped its reference to the allocator). What
+    // remains: the scene image + memory, the allocator's remaining
+    // allocations, and the Vulkan stack itself.
     this->destroySceneImage();
     m_alloc.reset();
     if (m_device != VK_NULL_HANDLE) {

@@ -407,14 +407,31 @@ bool Renderer::init(const UiWindow* win) {
 
 void Renderer::shutdown() {
     if (!ok) return;
-    // The GL backend needs its context current while the surface and the
-    // GrDirectContext are destroyed (their destructors issue GL calls); the
-    // other backends have nothing to do here.
+    // The GL backend needs its context current while the GPU resources and
+    // the GrDirectContext are destroyed (their destructors issue GL calls);
+    // the other backends have nothing to do here.
     platformPreContextDestroy();
-    // Release the render surface (it holds backend views into the platform's
-    // resources), then the GrDirectContext (its destructor flushes and syncs
-    // the outstanding GPU work on the platform device, so it must still be
-    // alive), and finally the platform's own objects.
+    // Release every GPU-backed image first: each one holds a reference to the
+    // GrDirectContext's image context, and unref'ing the last one destroys the
+    // context — whose destructor flushes and submits outstanding GPU work on
+    // the platform device. If any image outlived platformShutdown() (which
+    // destroys the VkDevice/VkInstance), that final unref in ~Renderer would
+    // submit on a dead device and crash. Releasing them here keeps the
+    // context (and the device) alive through the whole teardown.
+    m_glowPiece.mask = nullptr;
+    m_glowNext.mask = nullptr;
+    m_fontAtlas = nullptr;
+    m_fieldTex = nullptr;
+    m_brickImgs.clear();
+    m_frameImg = nullptr;
+    m_digitImgs.clear();
+    m_glowBoxImg = nullptr;
+    m_glowBoxImgNext = nullptr;
+    m_sparkleImgs.clear();
+    // Then the render surface (it holds backend views into the platform's
+    // resources), the GrDirectContext (its destructor flushes and syncs the
+    // outstanding GPU work on the platform device, which is still alive), and
+    // finally the platform's own objects.
     m_surface.reset();
     m_gr.reset();
     platformShutdown();

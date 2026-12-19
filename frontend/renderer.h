@@ -161,10 +161,10 @@ protected:
     // the Metal device/queue + CAMetalLayer (macOS), and the GrDirectContext
     // (stored in m_gr). Return false when the renderer cannot start.
     virtual bool platformInit(const UiWindow* win) = 0;
-    // Destroy the platform's GPU objects. Runs AFTER m_surface and m_gr are
-    // released (the GrDirectContext destructor flushes and syncs the
-    // outstanding GPU work on the platform's device, so it must still be
-    // alive).
+    // Destroy the platform's GPU objects. Runs AFTER all of the base class's
+    // GPU images, m_surface and m_gr are released (their destructors and the
+    // GrDirectContext destructor flush and sync the outstanding GPU work on
+    // the platform's device, so the device must still be alive here).
     virtual void platformShutdown() {}
     // Runs BEFORE m_surface and m_gr are released. The GL backend needs the
     // GL context current while the surface and the GrDirectContext are
