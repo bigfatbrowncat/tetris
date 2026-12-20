@@ -105,16 +105,62 @@ bool TetrisFrontend::start(const UiWindow* win) {
     if (const char* e = ::getenv("TETRIS_SCREENSHOT_PATH")) m_shotPath = e;
     if (m_shotFrame > 0) fprintf(stderr, "[tetris] screenshot at frame %d -> %s\n", m_shotFrame, m_shotPath);
 
+    // Replay instrumentation: the key/event log (write) and the replay
+    // input (read).
+    if (const char* e = ::getenv("TETRIS_KEYLOG")) {
+        m_keylog = ::fopen(e, "w");
+        if (m_keylog == nullptr)
+            fprintf(stderr, "[tetris] keylog %s: cannot open\n", e);
+    }
+    if (const char* e = ::getenv("TETRIS_REPLAY")) {
+        std::FILE* f = ::fopen(e, "r");
+        if (f == nullptr) {
+            fprintf(stderr, "[tetris] replay %s: cannot open\n", e);
+        } else {
+            char line[256];
+            while (::fgets(line, sizeof line, f) != nullptr) {
+                double t = 0.0;
+                int key = 0, down = 0;
+                if (::sscanf(line, "K t=%lf frame=%*d key=%d down=%d",
+                             &t, &key, &down) == 3) {
+                    m_replay.push_back({t, (TetrisBackend::Key)key, down != 0});
+                }
+            }
+            ::fclose(f);
+            m_replayMode = true;
+            fprintf(stderr, "[tetris] replay: %zu events from %s\n",
+                    m_replay.size(), e);
+        }
+    }
+
     return true;
 }
 
 void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
+    // Replay: feed the recorded key events at their recorded game times
+    // (before the update, like the original run's pushes). Live input is
+    // ignored in replay mode so the run stays deterministic.
+    if (m_replayMode) {
+        while (m_replayIdx < m_replay.size() &&
+               m_replay[m_replayIdx].t <= m_gameTimeMs) {
+            const ReplayEvent& e = m_replay[m_replayIdx++];
+            if (e.down) m_backend.keyDown(e.key);
+            else        m_backend.keyUp(e.key);
+        }
+    }
+
     // Input: drain the key state changes pushed by the UI thread.
     {
         std::lock_guard<std::mutex> lock(m_keysMutex);
         while (!m_keys.empty()) {
             const KeyEvent e = m_keys.front();
             m_keys.pop_front();
+            if (m_replayMode) continue;  // recorded input only
+            if (m_keylog != nullptr) {
+                ::fprintf(m_keylog, "K t=%.3f frame=%d key=%d down=%d\n",
+                          m_gameTimeMs, m_frameNo, (int)e.key, e.down ? 1 : 0);
+                ::fflush(m_keylog);
+            }
             if (e.down) m_backend.keyDown(e.key);
             else        m_backend.keyUp(e.key);
         }
@@ -123,11 +169,28 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
     // Advance game logic by the real elapsed time (drives gravity). During a
     // synchronous resize repaint the game is frozen (the canvas is resizing).
     const bool syncResize = m_syncResize.exchange(false);
-    if (!syncResize) m_backend.update(dt);
+    if (!syncResize) {
+        m_backend.update(dt);
+        m_gameTimeMs += dt * 1000.0;
+    }
     if (syncResize) m_renderer->setSyncResize(true);
 
-    // Render.
-    m_renderer->render(m_backend.state(), pixelW, pixelH);
+    // Render. The event log tags the state changes (spawn / clear / game
+    // over) with the same clock the key log uses.
+    const TetrisBackend::Snapshot s = m_backend.state();
+    if (m_keylog != nullptr && m_havePrev) {
+        const int spawn = (m_prev.piece[0].y - s.piece[0].y >= 3) ? 1 : 0;
+        if (spawn || s.lines != m_prev.lines || s.score != m_prev.score ||
+            s.gameOver != m_prev.gameOver) {
+            ::fprintf(m_keylog, "E t=%.3f frame=%d spawn=%d score=%ld lines=%d over=%d\n",
+                      m_gameTimeMs, m_frameNo, spawn, s.score, s.lines,
+                      s.gameOver ? 1 : 0);
+            ::fflush(m_keylog);
+        }
+    }
+    m_prev = s;
+    m_havePrev = true;
+    m_renderer->render(s, pixelW, pixelH);
     m_renderer->endFrame();
     // On a synchronous resize, wait until this frame's present has been
     // committed before waking repaintSynchronous(): on macOS the present is

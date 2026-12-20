@@ -27,9 +27,11 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <vector>
 
 #include "tetris_backend.h"
 #include "ui/window.h"
@@ -130,6 +132,24 @@ private:
     int m_shotFrame = 0;
     const char* m_shotPath = "tetris_shot.bmp";
     int m_frameNo = 0;
+
+    // --- deterministic replay instrumentation (diagnostics) -----------------
+    // TETRIS_SEED pins the backend's piece bag; TETRIS_KEYLOG records every
+    // key event (and the game events: spawn / clear / game over) with the
+    // game-time clock; TETRIS_REPLAY replays such a log (live input is
+    // ignored). The clock is the backend's own time base (ms of accumulated
+    // dt, frozen on synchronous-resize frames): gravity and the key repeater
+    // are accumulator-driven, so a run fed at these times sees the same
+    // timing regardless of the frame pacing.
+    double m_gameTimeMs = 0.0;
+    std::FILE* m_keylog = nullptr;
+    bool m_replayMode = false;
+    struct ReplayEvent { double t; TetrisBackend::Key key; bool down; };
+    std::vector<ReplayEvent> m_replay;
+    size_t m_replayIdx = 0;
+    // The previous frame's snapshot, for the event log.
+    bool m_havePrev = false;
+    TetrisBackend::Snapshot m_prev;
 };
 
 }  // namespace tetris::frontend

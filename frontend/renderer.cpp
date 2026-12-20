@@ -457,8 +457,8 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     canvas->save();
     canvas->concat(world);
 
-    // Trilinear (bilinear + mipmaps) for the two photo layers. Both draw
-    // their texture's full rect per quad, so kFast_SrcRectConstraint is
+    // Trilinear (bilinear + mipmaps) for the field photo layer. It draws
+    // its texture's full rect per quad, so kFast_SrcRectConstraint is
     // edge-safe (the texture's clamp-to-edge wrap handles the sub-texel taps
     // at the border) — and required, because the strict constraint drops the
     // mipmaps: SkCanvas.h, "kStrict_SrcRectConstraint disables the use of
@@ -607,17 +607,21 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     // 9) The golden HUD digits (res/digits.svg's digit layers — the values
     //    of SCORE / LEVEL / LINES; drawValue falls back to the font atlas's
     //    dot-matrix digits when the file is missing, so the two never mix).
-    //    The digit textures are pre-rendered once (256x256, mipmapped —
-    //    rasterizeDigits), so they draw trilinearly like the field: each
-    //    quad maps the texture's full rect, so kFast is edge-safe and keeps
-    //    the mipmaps (kStrict would drop them).
+    //    The digit textures are pre-rendered once (256x256 — rasterizeDigits).
+    //    They draw BILINEARLY (no mipmaps). On the ANGLE/D3D11 path, having
+    //    TWO mip-filtered layers in the frame (the field and the digits) makes
+    //    the field quad's shared triangle edge rasterize with a thin diagonal
+    //    coverage gap — a clear-colour "lens" wedge over the field (Windows-
+    //    only; bilinear on either layer removes it). The digits are small
+    //    smooth glyphs, so bilinear is visually indistinguishable, and it
+    //    keeps the field — the layer where shimmer would show — on mipmapped
+    //    trilinear.
     if (m_digitsOk && !m_digitQuads.empty()) {
         for (const Quad& q : m_digitQuads) {
             SkImage* tex = (q.tex >= 0 && q.tex < (int)m_digitImgs.size())
                                ? m_digitImgs[q.tex].get() : nullptr;
             if (!tex) continue;
-            drawQuad(canvas, q, tex, kTrilinear,
-                     SkCanvas::kFast_SrcRectConstraint);
+            drawQuad(canvas, q, tex, SkFilterMode::kLinear);
         }
         submitted = true;
     }

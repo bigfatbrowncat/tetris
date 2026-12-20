@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <fstream>
 #include <random>
@@ -82,6 +83,11 @@ const int CELLS[NUM_PIECES][4][4][2] = {
 class TetrisBackend::Impl {
 public:
     Impl() : grid(H, std::vector<int>(W, EMPTY)), rng(std::random_device{}()) {
+        // Pin the piece bag for debugging/replay (TETRIS_SEED): the bag order
+        // becomes deterministic, so a recorded key log replays the same game.
+        if (const char* e = std::getenv("TETRIS_SEED")) {
+            rng.seed(static_cast<unsigned int>(std::strtoul(e, nullptr, 10)));
+        }
         loadHigh();
         reset();
     }
