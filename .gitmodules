@@ -1,6 +1,0 @@
-[submodule "libgamewindow/third-party/skia-world/depot_tools"]
-	path = libgamewindow/third-party/skia-world/depot_tools
-	url = https://chromium.googlesource.com/chromium/tools/depot_tools
-[submodule "libgamewindow/third-party/skia-world/skia"]
-	path = libgamewindow/third-party/skia-world/skia
-	url = https://skia.googlesource.com/skia
