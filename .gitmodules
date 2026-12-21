@@ -1,0 +1,3 @@
+[submodule "libgamewindow/third-party/skia-world"]
+	path = libgamewindow/third-party/skia-world
+	url = ../skia-world
