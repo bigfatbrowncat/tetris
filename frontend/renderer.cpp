@@ -105,6 +105,13 @@ const RGB kOverlaySub {0.75f, 0.78f, 0.85f};
 // atlas alpha must stay aligned to the glyph).
 constexpr float kSolidGrowPx = 0.75f;
 
+// How long the window size must stay unchanged before the deferred brick/
+// frame/glow rasterization runs (see the debounce in render()). A drag-
+// resize keeps producing size changes faster than this, so the (expensive,
+// 15-45 ms) rasterization never runs inside a resize step — only once the
+// user stops resizing and the size settles.
+constexpr int kRasterSettleMs = 100;
+
 // World layout. y grows up; the window center maps to world (13,13) with
 // min(pw,ph)/26 px per world unit (the world CTM in render()).
 const float WORLD_X0 = 0.0f, WORLD_Y0 = 0.0f, WORLD_X1 = 26.0f, WORLD_Y1 = 26.0f;
@@ -416,10 +423,28 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     const int resized = m_plat->resize(pw, ph);
     if (resized < 0) return false;
     if (resized > 0) {
-        // The board cell's pixel size changed with the window: re-rasterize
-        // the brick/frame SVGs into the texture cache (a no-op between sizes
-        // — the cached textures are reused every frame).
+        // The board cell's pixel size changed with the window. Do NOT
+        // re-rasterize here: the SVG rasterization (blur/shadow filters)
+        // costs 15-45 ms, and during a drag-resize render() runs
+        // synchronously inside the WM_NCCALCSIZE handler — rasterizing here
+        // stalls every resize step for 1-3 frames and flickers the window.
+        // Instead, mark the textures stale and let the debounced
+        // re-rasterization below refresh them once the size settles; until
+        // then they are stretched to the new cell size (visually fine).
+        m_rasterDirty = true;
+        m_lastSizeChange = std::chrono::steady_clock::now();
+    }
+    // Debounced re-rasterization: the very first frame rasterizes immediately
+    // (there are no textures yet); afterwards it waits until the window size
+    // has been stable for kRasterSettleMs — a drag keeps resetting
+    // m_lastSizeChange, so the rasterization only runs once the user stops.
+    if (m_rasterDirty &&
+        (!m_everRasterized ||
+         std::chrono::steady_clock::now() - m_lastSizeChange >=
+             std::chrono::milliseconds(kRasterSettleMs))) {
         rasterizeBricks(pw, ph);
+        m_rasterDirty = false;
+        m_everRasterized = true;
     }
     const Layout L = computeLayout(pw, ph);
     m_quads.clear();
@@ -1305,10 +1330,10 @@ void Renderer::rasterizeDigits() {
 
 // Rasterize the parsed SVG DOMs into textures at the board cell's current
 // pixel size (the cell's world size under the world CTM: min(pw,ph)/26 px
-// per world unit). Re-run on every window size change; the raster SkImages
-// are cached and the GPU backend uploads each once, so the per-frame cost
-// stays a plain textured draw. A rasterization failure degrades to the
-// solid-color fallback (bricks) / no frames.
+// per world unit). Re-run when the window size settles (see the debounce in
+// render()); the raster SkImages are cached and the GPU backend uploads each
+// once, so the per-frame cost stays a plain textured draw. A rasterization
+// failure degrades to the solid-color fallback (bricks) / no frames.
 void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
     if (!m_bricksOk && !m_frameOk && !m_glowOk) return;
 

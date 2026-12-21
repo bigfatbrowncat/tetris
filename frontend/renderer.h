@@ -403,6 +403,14 @@ private:
     // The flicker's time base (set at init; the glow opacity is a function of
     // the elapsed time — see glowFlicker).
     std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
+
+    // Debounce state for the SVG brick/frame/glow rasterization: while the
+    // window size keeps changing (drag-resize) the expensive re-rasterization
+    // is skipped and the existing textures are stretched to fit; it runs once
+    // the size has been stable for kRasterSettleMs (see render()).
+    std::chrono::steady_clock::time_point m_lastSizeChange{};
+    bool m_rasterDirty = false;    // textures don't match the current size
+    bool m_everRasterized = false; // the first rasterization is never deferred
 };
 
 }  // namespace tetris::frontend
