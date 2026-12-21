@@ -19,14 +19,13 @@
 #    platform/win32/           Win32+DComp+D3D11 window + input (window.cpp)
 #                              and the Skia GL/ANGLE renderer
 #                              (renderer.cpp)
-#    third-party/skia-world/   Skia static libraries, built on demand by its
-#                              build.py (see the Skia section below);
-#                              SKIA_OUT_DIR points at the out dir of the
-#                              skia-world build for this platform +
+#    third-party/skia-world/   Skia static libraries, built by its
+#                              build.py in two stages (see the Skia section
+#                              below); SKIA_OUT_DIR points at the out dir of
+#                              the skia-world build for this platform +
 #                              configuration:
-#    Linux:   third-party/skia-world/out/static-{debug,release} (the
-#             prebuilt dirs, built by build-linux.{debug,release}.sh —
-#             Vulkan, headless, bundled freetype/harfbuzz/icu/webp)
+#    Linux:   third-party/skia-world/out/static-{debug,release}
+#             (Vulkan, headless, bundled freetype/harfbuzz/icu/webp)
 #    Windows: own skia-world build with
 #             skia_use_gl=true skia_use_egl=true skia_use_angle=true
 #             (the rest as in build-linux.release.sh, minus the Vulkan bits,
@@ -65,29 +64,40 @@
 # ============================================================================
 
 # ----------------------------------------------------------------------------
-#  Skia — static libraries (third-party/skia-world)
+#  Skia — static libraries (third-party/skia-world), built in two stages:
+#
+#    configure — at CMake configure time (build.py configure): fetch the
+#    build tools (gn/ninja), sync the submodules, apply the source patches,
+#    `gn gen` the ninja build, and record the static-lib target lists in
+#    the out dir. No compilation.
+#    build     — at CMake build time (a custom command whose outputs are
+#    the libraries themselves, running build.py build): ninja the static
+#    libraries. The link lines reference the libraries as implicit inputs,
+#    and a custom target that DEPENDS on them makes CMake emit the command's
+#    edge — so ninja has a rule for every library the link lines mention and
+#    builds them before linking. build.py build is incremental (ninja);
+#    after changing the Skia sources or the GN args, delete the out dir (or
+#    run build.py build directly) to force a rebuild.
 # ----------------------------------------------------------------------------
 # SKIA_OUT_DIR: the skia-world out dir holding the Skia libraries. Defaults
-# to the repo's third-party/skia-world/out/static-{debug,release}; when a
-# default out dir has no libraries yet, CMake builds it at configure time
-# with third-party/skia-world/build.py (fetch gn/ninja, sync deps, gn gen,
-# ninja the static libs — see the header comment for the per-OS GN args).
-# Single-config generators pick the dir via CMAKE_BUILD_TYPE (everything
-# but debug maps to release). Multi-config generators (Visual Studio, Ninja
-# Multi-Config) glob both dirs and select per configuration at generate
-# time via generator expressions: the Debug app links the debug Skia, every
-# other configuration the release one — their CRTs differ (/MTd vs /MT), so
-# a mismatch fails the link with LNK2038. An explicitly passed SKIA_OUT_DIR
-# is never built and must already contain the libraries (they then serve
-# every configuration), e.g.
+# to the repo's third-party/skia-world/out/static-{debug,release}; when an
+# explicit SKIA_OUT_DIR is passed, it is never built and must already
+# contain the libraries (they then serve every configuration), e.g.
 #   -DSKIA_OUT_DIR=/path/to/skia-world/out/win-release
 #
-# The Skia build runs at configure time, not as a build-time custom
-# command: the link line below (SKIA_LINK_LIBS) is generated at configure
-# time, so the libraries must exist before CMake generates — a custom
-# command would produce them too late and the executable would link
-# against an empty library list. build.py is incremental (ninja), so an
-# interrupted build resumes where it left off.
+# The link line (SKIA_LINK_LIBS) is generated at configure time, but the
+# libraries themselves only exist after the build stage — so for the
+# default out dirs the link list is derived from the configure stage's
+# target list (lib_targets_nodupes.txt: one ninja target name per line,
+# each a path relative to the out dir), not from a glob of the out dir.
+# The same list is the custom command's OUTPUT, which is what gives ninja
+# the rule (and the ordering) the link line's implicit inputs need.
+# Single-config generators pick the dir via CMAKE_BUILD_TYPE (everything
+# but debug maps to release). Multi-config generators (Visual Studio,
+# Ninja Multi-Config) configure both dirs and select per configuration at
+# generate time via generator expressions: the Debug app links the debug
+# Skia, every other configuration the release one — their CRTs differ
+# (/MTd vs /MT), so a mismatch fails the link with LNK2038.
 set(SKIA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world/skia")
 set(SKIA_WORLD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world")
 
@@ -95,7 +105,8 @@ set(SKIA_WORLD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world")
 # also picks up ANGLE's static libs — libEGL_static.lib, libGLESv2_static.lib,
 # translator.lib, ... — built by the patched skia-world build; libskia.lib
 # already bundles all of ANGLE, so the extras are harmless duplicates under
-# lazy archive extraction).
+# lazy archive extraction). Only used for an explicitly passed SKIA_OUT_DIR,
+# which is prebuilt and may not be a skia-world out dir.
 macro(_gamewindow_glob_skia_libs _dir _outvar)
     if(WIN32)
         file(GLOB _gw_skia_libs "${_dir}/*.lib")
@@ -109,6 +120,60 @@ macro(_gamewindow_glob_skia_libs _dir _outvar)
     endif()
     set(${_outvar} ${_gw_skia_libs})
 endmacro()
+
+# Derive the link libraries for one configured skia-world out dir from the
+# target list its configure stage wrote (lib_targets_nodupes.txt — one ninja
+# target name per line, each a path relative to the out dir). The libraries
+# themselves are produced by the build stage, so they cannot be globbed at
+# configure time; the list is the contract the build stage fulfils.
+function(_gamewindow_skia_libs_from_list _dir _outvar)
+    set(_list "${_dir}/lib_targets_nodupes.txt")
+    if(NOT EXISTS "${_list}")
+        message(FATAL_ERROR
+            "skia-world out dir ${_dir} is not configured (no "
+            "lib_targets_nodupes.txt). Run: python3 "
+            "${SKIA_WORLD_DIR}/build.py configure <config>.")
+    endif()
+    file(STRINGS "${_list}" _gw_list_lines)
+    set(_libs)
+    foreach(_line IN LISTS _gw_list_lines)
+        if(NOT _line)
+            continue()
+        endif()
+        # Windows ninja may prefix target names with "./".
+        string(REGEX REPLACE "^\\./" "" _line "${_line}")
+        list(APPEND _libs "${_dir}/${_line}")
+    endforeach()
+    set(${_outvar} ${_libs} PARENT_SCOPE)
+endfunction()
+
+# Run build.py's configure stage for one configuration, if its out dir is
+# not configured yet (the target list is the marker). CMake runs it at
+# configure time; it is the cheap half (no compilation) and is skipped on
+# reconfigures once the out dir is configured.
+function(_gamewindow_skia_configure _cfg)
+    set(_out "${SKIA_WORLD_DIR}/out/static-${_cfg}")
+    if(EXISTS "${_out}/lib_targets_nodupes.txt")
+        return()
+    endif()
+    message(STATUS "Configuring Skia (${_cfg}) with skia-world/build.py "
+                   "(fetch tools, sync deps, gn gen); this takes a while")
+    execute_process(
+        COMMAND ${Python3_EXECUTABLE} -u
+                ${SKIA_WORLD_DIR}/build.py configure ${_cfg}
+        RESULT_VARIABLE _gw_skia_configure_result)
+    if(NOT _gw_skia_configure_result EQUAL 0)
+        message(FATAL_ERROR
+            "skia-world build.py configure ${_cfg} failed (exit code "
+            "${_gw_skia_configure_result}); fix the cause in the output "
+            "above and re-run CMake — build.py resumes incrementally.")
+    endif()
+    if(NOT EXISTS "${_out}/lib_targets_nodupes.txt")
+        message(FATAL_ERROR
+            "skia-world build.py configure ${_cfg} left no target list in "
+            "${_out}.")
+    endif()
+endfunction()
 
 # The circular dependencies between the Skia static libraries:
 #   - GNU ld: --start-group/--end-group (the group is rescanned until closed).
@@ -146,62 +211,43 @@ if(DEFINED SKIA_OUT_DIR)
 elseif(CMAKE_CONFIGURATION_TYPES)
     # Multi-config generator (Visual Studio, Ninja Multi-Config, ...):
     # CMAKE_BUILD_TYPE is empty or irrelevant at configure time, so both
-    # configurations' out dirs are globbed here and selected per
-    # configuration at generate time via generator expressions — the Debug
-    # app links the debug Skia (/MTd libs), every other configuration the
-    # release one (/MT libs). A configuration mismatch fails the link with
-    # LNK2038 (RuntimeLibrary), which is exactly what this prevents.
+    # configurations are configured here and selected per configuration at
+    # generate time via generator expressions (see the section header).
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     foreach(_gw_cfg debug release)
         set(_gw_out "${SKIA_WORLD_DIR}/out/static-${_gw_cfg}")
-        _gamewindow_glob_skia_libs("${_gw_out}" _gw_libs_${_gw_cfg})
+        _gamewindow_skia_configure(${_gw_cfg})
+        _gamewindow_skia_libs_from_list("${_gw_out}" _gw_libs_${_gw_cfg})
         if(NOT _gw_libs_${_gw_cfg})
-            # Nothing built yet for this configuration — run the skia-world
-            # build right here, before anything compiles or links: the
-            # libraries feed the glob and the link line below, both
-            # generated at configure time, so a build-time custom command
-            # would come too late (the executable would link against an
-            # empty library list). build.py's output streams straight to
-            # the terminal (execute_process inherits stdio). It is
-            # incremental (ninja): an interrupted build resumes, and the
-            # next configure skips it once the libraries are there.
-            message(STATUS "No Skia ${_gw_cfg} libraries in ${_gw_out} — "
-                           "building them with skia-world/build.py; this "
-                           "takes a while")
-            execute_process(
-                COMMAND ${Python3_EXECUTABLE} -u
-                        ${SKIA_WORLD_DIR}/build.py ${_gw_cfg}
-                RESULT_VARIABLE _gw_skia_build_result)
-            if(NOT _gw_skia_build_result EQUAL 0)
-                message(FATAL_ERROR
-                    "skia-world build.py ${_gw_cfg} failed (exit code "
-                    "${_gw_skia_build_result}); fix the cause in the output "
-                    "above and re-run CMake — build.py resumes "
-                    "incrementally.")
-            endif()
-            _gamewindow_glob_skia_libs("${_gw_out}" _gw_libs_${_gw_cfg})
-            if(NOT _gw_libs_${_gw_cfg})
-                message(FATAL_ERROR
-                    "skia-world build.py ${_gw_cfg} produced no static "
-                    "libraries in ${_gw_out}.")
-            endif()
+            message(FATAL_ERROR
+                "No Skia static-lib targets recorded for ${_gw_cfg} in "
+                "${_gw_out} (lib_targets_nodupes.txt is empty).")
         endif()
+        # The build stage: ninja the static libraries of one configured
+        # configuration. Declaring the libraries themselves as the command's
+        # OUTPUT gives ninja the rule (and the ordering) the link lines'
+        # implicit inputs need. The command runs whenever any of its outputs
+        # is missing; build.py build is incremental (ninja), so a re-run is
+        # a cheap check. After changing the Skia sources or the GN args,
+        # delete the out dir (or run build.py build directly).
+        add_custom_command(
+            OUTPUT ${_gw_libs_${_gw_cfg}}
+            COMMAND ${Python3_EXECUTABLE} -u
+                    ${SKIA_WORLD_DIR}/build.py build ${_gw_cfg}
+            COMMENT "[skia] building the skia-world static libraries (${_gw_cfg})"
+            VERBATIM)
+        # The target's only job: make CMake emit the custom command's edge.
+        # The generator wires custom-command outputs into the build graph
+        # only via target sources / target DEPENDS — a link line referencing
+        # them is not enough, and ninja then fails at load time with
+        # "missing and no known rule to make it". (Verified with a minimal
+        # repro; CMake 3.31 / Ninja.) Nothing depends on the target itself —
+        # the link edges' implicit inputs pull the libraries in.
+        add_custom_target(skia-world-${_gw_cfg}
+            DEPENDS ${_gw_libs_${_gw_cfg}})
     endforeach()
-    # Manual escape hatches (not part of the default build): re-run the
-    # Skia builds on demand — `cmake --build build --target
-    # skia-world-debug` / `skia-world-release` (skia-world builds both).
-    # Incremental, so they're cheap when nothing changed.
-    add_custom_target(skia-world-debug
-        COMMAND ${Python3_EXECUTABLE} -u
-                ${SKIA_WORLD_DIR}/build.py debug
-        COMMENT "[skia] running the skia-world build (debug)"
-        VERBATIM)
-    add_custom_target(skia-world-release
-        COMMAND ${Python3_EXECUTABLE} -u
-                ${SKIA_WORLD_DIR}/build.py release
-        COMMENT "[skia] running the skia-world build (release)"
-        VERBATIM)
-    add_custom_target(skia-world DEPENDS skia-world-debug skia-world-release)
+    add_custom_target(skia-world
+        DEPENDS skia-world-debug skia-world-release)
 
     # Per-configuration link lists, selected by generator expression. The
     # semicolons inside a genex must be escaped, or CMake would split the
@@ -221,39 +267,34 @@ else()
         set(_gamewindow_cfg release)
     endif()
     set(SKIA_OUT_DIR "${SKIA_WORLD_DIR}/out/static-${_gamewindow_cfg}")
-    _gamewindow_glob_skia_libs("${SKIA_OUT_DIR}" SKIA_LIBS)
-
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    if(NOT SKIA_LIBS)
-        # Nothing built yet — run the skia-world build right here (same
-        # rationale as the multi-config path above).
-        message(STATUS "No Skia libraries in ${SKIA_OUT_DIR} — building them "
-                       "with skia-world/build.py (${_gamewindow_cfg}); this "
-                       "takes a while")
-        execute_process(
-            COMMAND ${Python3_EXECUTABLE} -u
-                    ${SKIA_WORLD_DIR}/build.py ${_gamewindow_cfg}
-            RESULT_VARIABLE _skia_build_result)
-        if(NOT _skia_build_result EQUAL 0)
-            message(FATAL_ERROR
-                "skia-world build.py failed (exit code ${_skia_build_result}); "
-                "fix the cause in the output above and re-run CMake — "
-                "build.py resumes incrementally.")
-        endif()
-        _gamewindow_glob_skia_libs("${SKIA_OUT_DIR}" SKIA_LIBS)
-    endif()
+    _gamewindow_skia_configure(${_gamewindow_cfg})
+    _gamewindow_skia_libs_from_list("${SKIA_OUT_DIR}" SKIA_LIBS)
     if(NOT SKIA_LIBS)
         message(FATAL_ERROR
-            "No Skia static libraries in ${SKIA_OUT_DIR} after the build.")
+            "No Skia static-lib targets recorded in ${SKIA_OUT_DIR} "
+            "(lib_targets_nodupes.txt is empty).")
     endif()
-    # Manual escape hatch (not part of the default build): re-runs build.py
-    # on demand — `cmake --build build --target skia-world`. Incremental,
-    # so it's cheap when nothing changed.
-    add_custom_target(skia-world
+    # The build stage: ninja the static libraries at build time. Declaring
+    # the libraries themselves as the command's OUTPUT gives ninja the rule
+    # (and the ordering) the link line's implicit inputs need. The command
+    # runs whenever any of its outputs is missing; build.py build is
+    # incremental (ninja), so a re-run is a cheap check. After changing the
+    # Skia sources or the GN args, delete the out dir (or run build.py
+    # build directly).
+    add_custom_command(
+        OUTPUT ${SKIA_LIBS}
         COMMAND ${Python3_EXECUTABLE} -u
-                ${SKIA_WORLD_DIR}/build.py ${_gamewindow_cfg}
-        COMMENT "[skia] running the skia-world build (${_gamewindow_cfg})"
+                ${SKIA_WORLD_DIR}/build.py build ${_gamewindow_cfg}
+        COMMENT "[skia] building the skia-world static libraries (${_gamewindow_cfg})"
         VERBATIM)
+    # The target's only job: make CMake emit the custom command's edge (the
+    # generator wires custom-command outputs into the build graph only via
+    # target sources / target DEPENDS — a link line referencing them is not
+    # enough, and ninja would fail at load time with "missing and no known
+    # rule to make it"). Nothing depends on the target itself — the link
+    # edge's implicit inputs pull the libraries in.
+    add_custom_target(skia-world DEPENDS ${SKIA_LIBS})
     _gamewindow_wrap_skia_link_libs(SKIA_LIBS SKIA_LINK_LIBS)
 endif()
 
@@ -346,3 +387,8 @@ target_link_libraries(gamewindow PUBLIC
     ${SKIA_LINK_LIBS}
     ${EXTRA_LIBS}
     ${UI_LINK})
+
+# NOTE: no add_dependencies() here — the Skia libraries are the OUTPUTs of
+# the build-stage custom commands (see above), and the link lines reference
+# them as implicit inputs, so ninja's own dependency graph guarantees they
+# exist before anything links them (and builds them if they are missing).
