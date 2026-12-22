@@ -40,6 +40,13 @@
 #    cmake -S . -B build
 #    cmake --build build            # ./build/tetris(.exe)
 #    (multi-config generators, e.g. Visual Studio: --build build --config Release)
+#    Use the Ninja generator (or Visual Studio on Windows): the skia-world
+#    build stage is wired through the generators' per-file dependency rules,
+#    which Unix Makefiles does not have (the Skia libs are link prerequisites
+#    with no per-file rule, so make fails with "No rule to make target ...").
+#    The Skia GPU backend is chosen with -DSKIA_BACKEND=<backend>:
+#    vulkan|gles on Linux (default vulkan), angle-dx11 on Windows,
+#    metal on macOS — see libgamewindow/CMakeLists.txt.
 #
 #  All generated files (the executable) are written only inside the build
 #  directory; the build never touches the source tree.

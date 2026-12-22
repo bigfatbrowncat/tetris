@@ -21,19 +21,25 @@
 #                              (renderer.cpp)
 #    third-party/skia-world/   Skia static libraries, built by its
 #                              build.py in two stages (see the Skia section
-#                              below); SKIA_OUT_DIR points at the out dir of
-#                              the skia-world build for this platform +
-#                              configuration:
+#                              below), for the GPU backend SKIA_BACKEND
+#                              selects — the platform's own by default
+#                              (vulkan on Linux, angle-dx11 on Windows,
+#                              metal on macOS; gles on Linux as an
+#                              alternative). SKIA_OUT_DIR points at the out
+#                              dir of that skia-world build:
 #    Linux:   third-party/skia-world/out/static-{debug,release}
-#             (Vulkan, headless, bundled freetype/harfbuzz/icu/webp)
-#    Windows: own skia-world build with
-#             skia_use_gl=true skia_use_egl=true skia_use_angle=true
-#             (the rest as in build-linux.release.sh, minus the Vulkan bits,
-#             plus bundled zlib) — skia-world/build.py links ANGLE
-#             statically into the same out dir (no DLLs); the EGL pbuffer
-#             over the D3D11 scene texture is the render target
+#             (the default vulkan backend: Vulkan, headless, bundled
+#             freetype/harfbuzz/icu/webp); the gles backend builds its own
+#             out/static-{debug,release}-gles
+#    Windows: own skia-world build with skia_use_gl=true skia_use_egl=true
+#             skia_use_angle=true (the rest as in build-linux.release.sh,
+#             minus the Vulkan bits, plus bundled zlib) — the angle-dx11
+#             backend, the only one on Windows. skia-world/build.py links
+#             ANGLE statically into the same out dir (no DLLs); the EGL
+#             pbuffer over the D3D11 scene texture is the render target
 #    macOS:   own skia-world build with skia_use_metal=true (the rest as in
-#             build-linux.release.sh, minus the Vulkan bits)
+#             build-linux.release.sh, minus the Vulkan bits) — the metal
+#             backend, the only one on macOS
 #
 #  Skia is the common drawing component; only its initialization is
 #  platform-specific. Each platform module's renderer.{h,cpp,mm}
@@ -79,9 +85,22 @@
 #    after changing the Skia sources or the GN args, delete the out dir (or
 #    run build.py build directly) to force a rebuild.
 # ----------------------------------------------------------------------------
+# SKIA_BACKEND: the GPU backend the skia-world build is run with (its
+# --backend= option) — which of Skia's GPU stacks the Skia libraries are
+# built with. Each backend is only buildable on the platform it targets:
+#   vulkan     Linux    headless Vulkan — the default
+#   gles       Linux    GLES through the system EGL/Mesa stack
+#   angle-dx11 Windows  GL through ANGLE over the D3D11 device — the default
+#   metal      macOS    Metal — the default
+# Defaults to the platform's own backend. The platform's default backend
+# builds into the historical out dirs (out/static-{debug,release}); any
+# other backend gets its own out dir with the backend name appended
+# (out/static-{debug,release}-<backend>) — the GN args differ, so the
+# builds must not share an out dir.
+#
 # SKIA_OUT_DIR: the skia-world out dir holding the Skia libraries. Defaults
-# to the repo's third-party/skia-world/out/static-{debug,release}; when an
-# explicit SKIA_OUT_DIR is passed, it is never built and must already
+# to the repo's third-party/skia-world/out/static-{debug,release}(-<backend>);
+# when an explicit SKIA_OUT_DIR is passed, it is never built and must already
 # contain the libraries (they then serve every configuration), e.g.
 #   -DSKIA_OUT_DIR=/path/to/skia-world/out/win-release
 #
@@ -100,6 +119,27 @@
 # (/MTd vs /MT), so a mismatch fails the link with LNK2038.
 set(SKIA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world/skia")
 set(SKIA_WORLD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world")
+
+# Resolve + validate SKIA_BACKEND (see the section header; the list below
+# must mirror build.py's BACKEND_HOSTS / DEFAULT_BACKENDS — the first entry
+# is the platform's default).
+if(WIN32)
+    set(_gw_skia_valid_backends "angle-dx11")
+elseif(APPLE)
+    set(_gw_skia_valid_backends "metal")
+else()
+    set(_gw_skia_valid_backends "vulkan" "gles")
+endif()
+list(GET _gw_skia_valid_backends 0 _gw_skia_default)
+if(NOT SKIA_BACKEND)
+    set(SKIA_BACKEND "${_gw_skia_default}")
+endif()
+if(NOT SKIA_BACKEND IN_LIST _gw_skia_valid_backends)
+    message(FATAL_ERROR
+        "SKIA_BACKEND ${SKIA_BACKEND} cannot be built on this platform; "
+        "choose from: ${_gw_skia_valid_backends} (default "
+        "${_gw_skia_default}).")
+endif()
 
 # Collect the Skia static libraries in <dir> into <outvar> (on Windows this
 # also picks up ANGLE's static libs — libEGL_static.lib, libGLESv2_static.lib,
@@ -147,20 +187,35 @@ function(_gamewindow_skia_libs_from_list _dir _outvar)
     set(${_outvar} ${_libs} PARENT_SCOPE)
 endfunction()
 
+# The skia-world out dir for one configuration under the chosen SKIA_BACKEND:
+# the platform's default backend keeps the historical dir name, any other
+# backend gets its own dir with the backend name appended (its GN args
+# differ, so the two builds must not share an out dir). Must mirror
+# build.py's out_rel_dir().
+function(_gw_skia_out_dir _cfg _outvar)
+    if(SKIA_BACKEND STREQUAL _gw_skia_default)
+        set(_suffix "")
+    else()
+        set(_suffix "-${SKIA_BACKEND}")
+    endif()
+    set(${_outvar} "${SKIA_WORLD_DIR}/out/static-${_cfg}${_suffix}" PARENT_SCOPE)
+endfunction()
+
 # Run build.py's configure stage for one configuration, if its out dir is
 # not configured yet (the target list is the marker). CMake runs it at
 # configure time; it is the cheap half (no compilation) and is skipped on
 # reconfigures once the out dir is configured.
-function(_gamewindow_skia_configure _cfg)
-    set(_out "${SKIA_WORLD_DIR}/out/static-${_cfg}")
+function(_gamewindow_skia_configure _cfg _out)
     if(EXISTS "${_out}/lib_targets_nodupes.txt")
         return()
     endif()
-    message(STATUS "Configuring Skia (${_cfg}) with skia-world/build.py "
-                   "(fetch tools, sync deps, gn gen); this takes a while")
+    message(STATUS "Configuring Skia (${_cfg}, backend ${SKIA_BACKEND}) "
+                   "with skia-world/build.py (fetch tools, sync deps, gn "
+                   "gen); this takes a while")
     execute_process(
         COMMAND ${Python3_EXECUTABLE} -u
                 ${SKIA_WORLD_DIR}/build.py configure ${_cfg}
+                --backend=${SKIA_BACKEND}
         RESULT_VARIABLE _gw_skia_configure_result)
     if(NOT _gw_skia_configure_result EQUAL 0)
         message(FATAL_ERROR
@@ -215,8 +270,8 @@ elseif(CMAKE_CONFIGURATION_TYPES)
     # generate time via generator expressions (see the section header).
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     foreach(_gw_cfg debug release)
-        set(_gw_out "${SKIA_WORLD_DIR}/out/static-${_gw_cfg}")
-        _gamewindow_skia_configure(${_gw_cfg})
+        _gw_skia_out_dir(${_gw_cfg} _gw_out)
+        _gamewindow_skia_configure(${_gw_cfg} "${_gw_out}")
         _gamewindow_skia_libs_from_list("${_gw_out}" _gw_libs_${_gw_cfg})
         if(NOT _gw_libs_${_gw_cfg})
             message(FATAL_ERROR
@@ -234,7 +289,8 @@ elseif(CMAKE_CONFIGURATION_TYPES)
             OUTPUT ${_gw_libs_${_gw_cfg}}
             COMMAND ${Python3_EXECUTABLE} -u
                     ${SKIA_WORLD_DIR}/build.py build ${_gw_cfg}
-            COMMENT "[skia] building the skia-world static libraries (${_gw_cfg})"
+                    --backend=${SKIA_BACKEND}
+            COMMENT "[skia] building the skia-world static libraries (${_gw_cfg}, ${SKIA_BACKEND})"
             VERBATIM)
         # The target's only job: make CMake emit the custom command's edge.
         # The generator wires custom-command outputs into the build graph
@@ -266,9 +322,10 @@ else()
         # Everything but debug maps to release.
         set(_gamewindow_cfg release)
     endif()
-    set(SKIA_OUT_DIR "${SKIA_WORLD_DIR}/out/static-${_gamewindow_cfg}")
+    _gw_skia_out_dir(${_gamewindow_cfg} _gw_out)
+    set(SKIA_OUT_DIR "${_gw_out}")
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
-    _gamewindow_skia_configure(${_gamewindow_cfg})
+    _gamewindow_skia_configure(${_gamewindow_cfg} "${SKIA_OUT_DIR}")
     _gamewindow_skia_libs_from_list("${SKIA_OUT_DIR}" SKIA_LIBS)
     if(NOT SKIA_LIBS)
         message(FATAL_ERROR
@@ -286,7 +343,8 @@ else()
         OUTPUT ${SKIA_LIBS}
         COMMAND ${Python3_EXECUTABLE} -u
                 ${SKIA_WORLD_DIR}/build.py build ${_gamewindow_cfg}
-        COMMENT "[skia] building the skia-world static libraries (${_gamewindow_cfg})"
+                --backend=${SKIA_BACKEND}
+        COMMENT "[skia] building the skia-world static libraries (${_gamewindow_cfg}, ${SKIA_BACKEND})"
         VERBATIM)
     # The target's only job: make CMake emit the custom command's edge (the
     # generator wires custom-command outputs into the build graph only via
