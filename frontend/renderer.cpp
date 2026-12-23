@@ -105,13 +105,6 @@ const RGB kOverlaySub {0.75f, 0.78f, 0.85f};
 // atlas alpha must stay aligned to the glyph).
 constexpr float kSolidGrowPx = 0.75f;
 
-// How long the window size must stay unchanged before the deferred brick/
-// frame/glow rasterization runs (see the debounce in render()). A drag-
-// resize keeps producing size changes faster than this, so the (expensive,
-// 15-45 ms) rasterization never runs inside a resize step — only once the
-// user stops resizing and the size settles.
-constexpr int kRasterSettleMs = 100;
-
 // World layout. y grows up; the window center maps to world (13,13) with
 // min(pw,ph)/26 px per world unit (the world CTM in render()).
 const float WORLD_X0 = 0.0f, WORLD_Y0 = 0.0f, WORLD_X1 = 26.0f, WORLD_Y1 = 26.0f;
@@ -133,9 +126,9 @@ const ImageRect kNextSlot  {2590,  2140, 3155,  2495};  // NEXT preview area
 
 // The seven brick SVGs (res/brick-<color>.svg), indexed by piece id (the
 // same color mapping as kColor): 0 I, 1 O, 2 T, 3 S, 4 Z, 5 J, 6 L. They are
-// parsed once at init (loadBricks) and rasterized into textures at the
-// current board-cell pixel size on every window size change (rasterizeBricks)
-// — the SVGs are the source of truth; no PNGs are shipped. The golden frame
+// parsed once at init (loadBricks) and pre-rendered once at init at the
+// fullscreen reference size, mipmapped (rasterizeBricks) — the SVGs are the
+// source of truth; no PNGs are shipped. The golden frame
 // around the fallen bricks / the ghost shadow is res/brick-frame.svg.
 const char* const kBrickFiles[7] = {
     "brick-teal.svg",     // I
@@ -322,8 +315,8 @@ sk_sp<SkImage> decodePng(const std::string& path) {
 }
 
 // Parse one SVG file (looked up by the caller) into an SkSVGDOM; the DOM is
-// parsed once and rasterized into textures at the current cell size on every
-// resize (Renderer::rasterizeBricks). Returns nullptr on any failure. The
+// parsed once and pre-rendered once at init (Renderer::rasterizeBricks).
+// Returns nullptr on any failure. The
 // container size pins the DOM's viewport to its viewBox (the frame SVG
 // carries no width/height attributes; the bricks declare the same box in
 // absolute units, where the call is a no-op; the glow SVG declares the 300x300
@@ -335,6 +328,31 @@ sk_sp<SkSVGDOM> parseSvg(const std::string& path, float vw, float vh) {
     if (!dom) return nullptr;
     dom->setContainerSize(SkSize::Make(vw, vh));
     return dom;
+}
+
+// Round v UP to the next power of two — the pre-rendered texture sizes.
+// Rounding up (not to the nearest) guarantees the texture is never smaller
+// than the fullscreen reference it was rasterized for: no window size ever
+// MAGNIFIES it (smaller windows sample the reduced mip levels instead), and
+// a power of two keeps the mip chain exact.
+int po2Up(float v) {
+    int n = 1;
+    while ((float)n < v) n <<= 1;
+    return n;
+}
+
+// The primary monitor's pixel size — the window's size when "zoomed to the
+// full screen", the reference every SVG texture is pre-rendered for
+// (rasterizeBricks). The process is per-monitor DPI aware (see win32's
+// window.cpp), so the metrics are physical pixels. Fallback (other
+// platforms / headless): 1920x1080.
+void fullscreenSize(uint32_t& w, uint32_t& h) {
+    w = 0; h = 0;
+#if defined(_WIN32)
+    w = (uint32_t)GetSystemMetrics(SM_CXSCREEN);
+    h = (uint32_t)GetSystemMetrics(SM_CYSCREEN);
+#endif
+    if (w == 0 || h == 0) { w = 1920; h = 1080; }
 }
 
 // Piecewise-linear tone curve lookup over a 0..1 knot table (the digit
@@ -377,6 +395,11 @@ bool Renderer::init(const UiWindow* win) {
 
     loadFieldImage();
     loadBricks();
+    // Pre-render every SVG texture ONCE, sized for the window zoomed to the
+    // full screen (power-of-two dimensions, mipmapped): no resize ever
+    // re-renders an SVG again. Also sets m_refPxPerUnit — the scale the glow
+    // masks compose at (buildScene), keeping them size-independent too.
+    rasterizeBricks();
     loadDigits();
     ok = true;
     return true;
@@ -420,32 +443,13 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     // only when (pw, ph) differs from the last successful size (1 = resized
     // now, 0 = unchanged, -1 = failed — the frame is then skipped and the
     // next frame retries).
-    const int resized = m_plat->resize(pw, ph);
-    if (resized < 0) return false;
-    if (resized > 0) {
-        // The board cell's pixel size changed with the window. Do NOT
-        // re-rasterize here: the SVG rasterization (blur/shadow filters)
-        // costs 15-45 ms, and during a drag-resize render() runs
-        // synchronously inside the WM_NCCALCSIZE handler — rasterizing here
-        // stalls every resize step for 1-3 frames and flickers the window.
-        // Instead, mark the textures stale and let the debounced
-        // re-rasterization below refresh them once the size settles; until
-        // then they are stretched to the new cell size (visually fine).
-        m_rasterDirty = true;
-        m_lastSizeChange = std::chrono::steady_clock::now();
-    }
-    // Debounced re-rasterization: the very first frame rasterizes immediately
-    // (there are no textures yet); afterwards it waits until the window size
-    // has been stable for kRasterSettleMs — a drag keeps resetting
-    // m_lastSizeChange, so the rasterization only runs once the user stops.
-    if (m_rasterDirty &&
-        (!m_everRasterized ||
-         std::chrono::steady_clock::now() - m_lastSizeChange >=
-             std::chrono::milliseconds(kRasterSettleMs))) {
-        rasterizeBricks(pw, ph);
-        m_rasterDirty = false;
-        m_everRasterized = true;
-    }
+    if (m_plat->resize(pw, ph) < 0) return false;
+    // A resize only changes the SAMPLING scale of the scene: every SVG
+    // texture was pre-rendered once at init for the fullscreen reference
+    // size (rasterizeBricks, mipmapped) and the glow masks compose at the
+    // same reference scale — so there is nothing to refresh here. (The old
+    // per-resize re-rasterization stalled drag-resizes for 15-45 ms per
+    // step, and the stretched textures artifacted when the window grew.)
     const Layout L = computeLayout(pw, ph);
     m_quads.clear();
     m_frameQuads.clear();
@@ -459,7 +463,7 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     // kSolidGrowPx of screen space is kSolidGrowPx/scale world units.
     const float scale = (float)(pw < ph ? pw : ph) / 26.0f;
     const float grow = scale > 0.0f ? kSolidGrowPx / scale : 0.0f;
-    buildScene(L, s, grow, scale);
+    buildScene(L, s, grow);
 
     // Per-frame view setup (the Metal nextDrawable + surface wrap; the GL
     // context bind). Must run before the canvas is obtained: on the platforms
@@ -501,6 +505,9 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
         submitted = true;
     }
     // 2) The golden frames around the fallen bricks — behind ALL bricks.
+    //    Bilinear (strict) like every pass but the field: mip-filtered
+    //    sampling on the ANGLE/D3D11 path re-triggers the field's black
+    //    coverage wedge (see the digits pass's note).
     if (m_frameOk && m_frameImg && !m_frameQuads.empty()) {
         for (const Quad& q : m_frameQuads) {
             drawQuad(canvas, q, m_frameImg.get(), SkFilterMode::kLinear);
@@ -514,6 +521,10 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
             SkImage* tex = (q.tex >= 0 && q.tex < (int)m_brickImgs.size())
                                ? m_brickImgs[q.tex].get() : nullptr;
             if (!tex) continue;
+            // Bilinear (strict): the gems are pre-rendered once at the
+            // fullscreen reference (rasterizeBricks), so a resize never
+            // re-rasterizes — but mip-filtered SAMPLING would re-trigger
+            // the ANGLE coverage wedge (see the digits pass's note).
             drawQuad(canvas, q, tex, SkFilterMode::kLinear);
         }
         submitted = true;
@@ -632,15 +643,21 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     // 9) The golden HUD digits (res/digits.svg's digit layers — the values
     //    of SCORE / LEVEL / LINES; drawValue falls back to the font atlas's
     //    dot-matrix digits when the file is missing, so the two never mix).
-    //    The digit textures are pre-rendered once (256x256 — rasterizeDigits).
-    //    They draw BILINEARLY (no mipmaps). On the ANGLE/D3D11 path, having
-    //    TWO mip-filtered layers in the frame (the field and the digits) makes
-    //    the field quad's shared triangle edge rasterize with a thin diagonal
-    //    coverage gap — a clear-colour "lens" wedge over the field (Windows-
-    //    only; bilinear on either layer removes it). The digits are small
-    //    smooth glyphs, so bilinear is visually indistinguishable, and it
-    //    keeps the field — the layer where shimmer would show — on mipmapped
-    //    trilinear.
+    //    The digit textures are pre-rendered once at init (fixed 256x256 —
+    //    power of two, mip chain: rasterizeDigits) — already size-independent
+    //    like the brick/effect textures, and 256px is several times the
+    //    digits' on-screen height even at a 4K fullscreen. They still draw
+    //    BILINEARLY: on the ANGLE/D3D11 path, having mip-filtered layers in
+    //    the frame made the field quad's shared triangle edge rasterize with
+    //    a thin diagonal coverage gap — a clear-colour "lens" wedge over the
+    //    field (Windows-only; bilinear on either layer removed it). The
+    //    digits are small smooth glyphs, so bilinear is visually
+    //    indistinguishable. NOTE: the wedge was confirmed to reappear when
+    //    the brick/frame/glow/sparkle passes sampled trilinearly — they all
+    //    draw BILINEARLY now (strict), like the digits. Their textures keep
+    //    the mip chains (one-time cost) for backends — or an ANGLE fix —
+    //    where mip-filtered sampling is safe; flipping a pass back to
+    //    trilinear is then a one-line change.
     if (m_digitsOk && !m_digitQuads.empty()) {
         for (const Quad& q : m_digitQuads) {
             SkImage* tex = (q.tex >= 0 && q.tex < (int)m_digitImgs.size())
@@ -799,8 +816,7 @@ void Renderer::drawOverlay(std::vector<Quad>& v, const Layout& L, const std::str
     drawText(v, cx - (float)sub.size() * 0.5f * cw, cy - ch, sub, kOverlaySub, 0.55f * cw);
 }
 
-void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow,
-                          float pxPerUnit) {
+void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow) {
     // Per-axis cell size: the glass is not exactly 1:2 (its aspect ~0.53 vs
     // the board's 0.5), so the gems are slightly wider than tall — accepted
     // in favor of the grid filling the glass exactly.
@@ -878,7 +894,10 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
                 pieceCells.push_back({px, py});
         }
         auto fillGlow = [&](GlowShape& g, const std::vector<std::pair<int, int>>& cells) {
-            updateGlowMask(g, cells, cw, ch, pxPerUnit, m_glowBoxImg.get());
+            // Composed at the FULLSCREEN REFERENCE scale (m_refPxPerUnit),
+            // not the window's: the mask is size-independent, so a resize
+            // never rebuilds it (and it matches the glow box's resolution).
+            updateGlowMask(g, cells, cw, ch, m_refPxPerUnit, m_glowBoxImg.get());
             // The per-cell world centers — the sparkles' emission points (one
             // spot per cube; cellRect: grid y=0 is the top row) — and the
             // cells' world bbox.
@@ -942,7 +961,7 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             dy0 = std::min(dy0, dy);
             dy1 = std::max(dy1, dy);
         }
-        updateGlowMask(m_glowNext, nextCells, ncell, ncell, pxPerUnit,
+        updateGlowMask(m_glowNext, nextCells, ncell, ncell, m_refPxPerUnit,
                        m_glowBoxImgNext.get());
         if (m_glowNext.mask) {
             const float x0 = nbx + dx0 * ncell;
@@ -1328,22 +1347,40 @@ void Renderer::rasterizeDigits() {
             nthreads);
 }
 
-// Rasterize the parsed SVG DOMs into textures at the board cell's current
-// pixel size (the cell's world size under the world CTM: min(pw,ph)/26 px
-// per world unit). Re-run when the window size settles (see the debounce in
-// render()); the raster SkImages are cached and the GPU backend uploads each
-// once, so the per-frame cost stays a plain textured draw. A rasterization
-// failure degrades to the solid-color fallback (bricks) / no frames.
-void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
+// Rasterize the parsed SVG DOMs ONCE (at init) into textures sized for the
+// game window zoomed to the FULL SCREEN (the primary monitor's size —
+// fullscreenSize). The GPU-drawn textures (bricks, frame, sparklemasks) get
+// each dimension rounded UP to the next power of two (po2Up) and a mip
+// chain; the two glow BOXES keep their exact reference size — they are the
+// masks' composition source, whose pixel geometry depends on the box-to-cell
+// ratio (updateGlowMask), and they are never GPU textures. Everything is
+// size-independent: no window resize ever re-renders an SVG (the old per-
+// resize rasterization stalled drag-resizes for 15-45 ms per step, and the
+// textures stretched between settles artifacted when the window grew).
+// Smaller windows would sample the reduced (lower) mip levels on a backend
+// where mip-filtered sampling is safe (on ANGLE/D3D11 every pass but the
+// field draws bilinearly — mip-filtered sampling re-triggers the field's
+// black coverage wedge, see the render() pass notes); a window larger than
+// the reference magnifies the base level (still smooth, no re-render).
+// Also sets m_refPxPerUnit — the scale the glow masks compose at
+// (buildScene), so they are size-independent too. A rasterization failure
+// degrades to the solid-color fallback (bricks) / no frames / no glow.
+void Renderer::rasterizeBricks() {
     if (!m_bricksOk && !m_frameOk && !m_glowOk) return;
 
-    // The cell's pixel size at this window size.
-    const Layout L = computeLayout(pw, ph);
-    const float pxPerUnit = (float)(pw < ph ? pw : ph) / 26.0f;
+    // The fullscreen reference: the layout the window would have covering
+    // the primary monitor, and its world-to-pixel scale.
+    uint32_t rw = 0, rh = 0;
+    fullscreenSize(rw, rh);
+    const Layout L = computeLayout(rw, rh);
+    const float pxPerUnit = (float)(rw < rh ? rw : rh) / 26.0f;
+    m_refPxPerUnit = pxPerUnit;
+    // The board cell's pixel size at the reference; the SVG viewBox maps
+    // onto the texture, each dimension rounded up to a power of two.
     const float cwPx = (L.board.x1 - L.board.x0) / (float)W * pxPerUnit;
     const float chPx = (L.board.y1 - L.board.y0) / (float)H * pxPerUnit;
-    const int texW = std::max(1, (int)std::lround(cwPx));
-    const int texH = std::max(1, (int)std::lround(chPx));
+    const int texW = po2Up(cwPx);
+    const int texH = po2Up(chPx);
 
     auto rasterize = [&](const SkSVGDOM* dom) -> sk_sp<SkImage> {
         if (!dom) return nullptr;
@@ -1358,11 +1395,24 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
         dom->render(c);
         return surf->makeImageSnapshot();
     };
+    // Upload with a mip chain. The draw passes sample BILINEARLY on the
+    // ANGLE/D3D11 path (mip-filtered sampling re-triggers the field's black
+    // coverage wedge — see the render() pass notes), so the chains are not
+    // sampled there; they are kept for backends — or an ANGLE fix — where
+    // trilinear is safe. Keep the raster image when the upload fails
+    // (bilinear still works).
+    auto mipped = [&](sk_sp<SkImage> img) -> sk_sp<SkImage> {
+        if (!img) return img;
+        if (sk_sp<SkImage> mip = SkImages::TextureFromImage(
+                m_plat->gr(), img.get(), skgpu::Mipmapped::kYes))
+            return mip;
+        return img;
+    };
 
     if (m_bricksOk) {
         m_brickImgs.assign(7, nullptr);
         for (int i = 0; i < 7; i++) {
-            m_brickImgs[i] = rasterize(m_svgDoms[i].get());
+            m_brickImgs[i] = mipped(rasterize(m_svgDoms[i].get()));
             if (!m_brickImgs[i]) {
                 fprintf(stderr, "[tetris] brick svg rasterization failed at %dx%d; "
                                 "using solid colors for pieces\n", texW, texH);
@@ -1373,7 +1423,7 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
         }
     }
     if (m_frameOk) {
-        m_frameImg = rasterize(m_frameDom.get());
+        m_frameImg = mipped(rasterize(m_frameDom.get()));
         if (!m_frameImg) {
             fprintf(stderr, "[tetris] frame svg rasterization failed at %dx%d; "
                             "the bricks render without frames\n", texW, texH);
@@ -1385,24 +1435,22 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
     // so a window resize never re-renders the digits' SVG.
     // The glow box: the same density as the brick art (the glow SVG's gem
     // matches the 220x219 brick box, centered), over the kGlowSpan-wide box
-    // (the viewBox + margin), so the texture is (kGlowSpan/kSvgW x
-    // kGlowSpan/kSvgH) times the brick texture's size. The glow masks are
-    // rasterized at the cell size too: drop them (the cells key no longer
-    // matches) so buildScene rebuilds them at the new size.
-    m_glowPiece.cells.clear();
-    m_glowPiece.mask = nullptr;
-    m_glowPiece.valid = false;
-    m_glowNext.cells.clear();
-    m_glowNext.mask = nullptr;
-    m_glowNext.valid = false;
+    // (the viewBox + margin), at the fullscreen reference — at the EXACT
+    // (rounded) pixel size, NOT power-of-two: the box is the COMPOSITION
+    // source of the glow masks, whose pixel geometry is the box size against
+    // the cell pixel size (updateGlowMask) — a po2 round-up (67.5 -> 128)
+    // would nearly double the box relative to the cells, overlapping the
+    // halos ~2x and distorting the composited fire. The box is never a GPU
+    // texture, so po2 buys nothing. The masks composite from it at
+    // m_refPxPerUnit (buildScene) — size-independent, no resize invalidation.
     if (m_glowOk) {
         // Only the "Firebase 0" layer of the file is the glow mask (the rest
         // of the file are the sparkle effect's layers, below): renderNode
         // draws it as if it were the root's only child — same user space and
         // the same top-level <defs> filters as the full render.
         SkSVGPresentationContext pctx;
-        const int gwTex = std::max(1, (int)std::lround(texW * kGlowSpan / kSvgW));
-        const int ghTex = std::max(1, (int)std::lround(texH * kGlowSpan / kSvgH));
+        const int gwTex = std::max(1, (int)std::lround(cwPx * kGlowSpan / kSvgW));
+        const int ghTex = std::max(1, (int)std::lround(chPx * kGlowSpan / kSvgH));
         SkImageInfo info = SkImageInfo::MakeN32Premul(gwTex, ghTex,
                                                       SkColorSpace::MakeSRGB());
         sk_sp<SkSurface> surf = SkSurfaces::Raster(info);
@@ -1414,6 +1462,9 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             c->scale((float)gwTex / kGlowSpan, (float)ghTex / kGlowSpan);
             c->translate(kGlowMargin, kGlowMargin);
             m_glowDom->renderNode(c, pctx, "Firebase_0");
+            // Stays a raster image: it is the COMPOSITION source of the glow
+            // masks (updateGlowMask draws it into a raster surface), never
+            // drawn on the GPU directly — no mip chain needed.
             m_glowBoxImg = surf->makeImageSnapshot();
         }
         if (!m_glowBoxImg) {
@@ -1442,7 +1493,10 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             c->translate(kGlowMargin, kGlowMargin);
             m_glowDom->renderNode(c, pctx, kSparkleFirebase[i]);
             m_glowDom->renderNode(c, pctx, kSparkleSparkles[i]);
-            m_sparkleImgs[i] = ssurf->makeImageSnapshot();
+            // The sparklemasks ARE drawn on the GPU (additively) — upload
+            // with a mip chain like the bricks (bilinear on ANGLE/D3D11,
+            // see the render() pass notes).
+            m_sparkleImgs[i] = mipped(ssurf->makeImageSnapshot());
             if (!m_sparkleImgs[i]) {
                 fprintf(stderr, "[tetris] sparklemask %d rasterization failed "
                                 "at %dx%d; the sparkles will not pop\n",
@@ -1450,10 +1504,13 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
             }
         }
     }
-    // The NEXT preview's glow box, rasterized at the preview's cell size: the
-    // NEXT cells are smaller than the board cells, so reusing the board-sized
-    // box would make the NEXT halo proportionally too big. Same mapping as
-    // above (the gem in the glow SVG matches the 220x219 brick art, centered).
+    // The NEXT preview's glow box, rasterized at the preview's cell size AT
+    // THE FULLSCREEN REFERENCE: the NEXT cells are smaller than the board
+    // cells, so reusing the board-sized box would make the NEXT halo
+    // proportionally too big. Same mapping as above (the gem in the glow SVG
+    // matches the 220x219 brick art, centered). EXACT sizes, not
+    // power-of-two — same reason as the board's box: it is the NEXT mask's
+    // composition source, never a GPU texture.
     m_glowBoxImgNext = nullptr;
     if (m_glowOk) {
         SkSVGPresentationContext pctx;
@@ -1479,6 +1536,9 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
                     gwnTex, ghnTex);
         }
     }
+    fprintf(stderr, "[tetris] svg textures pre-rendered once at the fullscreen "
+                    "reference (%ux%u): bricks/frame %dx%d, mipmapped\n",
+            rw, rh, texW, texH);
 }
 
 // (Re)build one glow mask (see the declaration in renderer.h). The mask is
@@ -1488,7 +1548,9 @@ void Renderer::rasterizeBricks(uint32_t pw, uint32_t ph) {
 // gradually — the mask is white inside the shape, yellow-to-transparent at
 // its edges. Cached per cell-set: the falling piece moves one row per drop
 // step and the ghost with it, so the mask rebuilds only when the shape's
-// cells actually change (rotation / new piece / resize).
+// cells actually change (rotation / new piece). The pxPerUnit passed in is
+// the fullscreen reference scale (m_refPxPerUnit), so the mask is
+// size-independent: a resize never rebuilds it.
 void Renderer::updateGlowMask(GlowShape& g, const std::vector<std::pair<int, int>>& cells,
                               float cw, float ch, float pxPerUnit, const SkImage* box) {
     if (cells == g.cells && g.mask) return;  // unchanged shape: keep the cache

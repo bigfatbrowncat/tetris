@@ -190,8 +190,7 @@ private:
     // and the falling piece's into m_pieceQuads (both over the glow masks);
     // HUD text and overlays into m_quads. Also maintains the glow masks
     // (m_glowPiece / m_glowNext) for the falling piece and the NEXT preview.
-    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow,
-                    float pxPerUnit);
+    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow);
     // Draw one scene quad into the canvas (the world CTM is already
     // concatenated): the per-quad UV rect maps the quad's (grown) rect to the
     // texture rect, the paint color modulates the premultiplied texture — the
@@ -235,12 +234,17 @@ private:
     // digit textures are size-independent, so a window resize never
     // re-renders the digits' SVG.
     void rasterizeDigits();
-    // Rasterize the parsed SVG DOMs into textures at the current board-cell
-    // pixel size (re-run on every window size change, so the gems stay sharp
-    // at any size); the raster SkImages are cached and uploaded to the GPU
-    // lazily on first draw. Called from render() on the resize path. Also
-    // invalidates the glow masks (they are rasterized at the cell size).
-    void rasterizeBricks(uint32_t pw, uint32_t ph);
+    // Rasterize the parsed SVG DOMs ONCE (at init) into textures sized for
+    // the game window zoomed to the FULL SCREEN (the primary monitor's
+    // size), each dimension rounded UP to the next power of two and uploaded
+    // with a mip chain: the textures are size-independent, so no window
+    // resize ever re-renders an SVG — smaller windows would sample the
+    // reduced (lower) mip levels on a backend where mip-filtered sampling
+    // is safe (on ANGLE/D3D11 every pass but the field draws bilinearly —
+    // see the render() pass notes); a larger window magnifies the base
+    // level (still smooth, no re-render). Sets m_refPxPerUnit (the
+    // same reference scale the glow masks compose at). Called from init().
+    void rasterizeBricks();
     // One glowing shape (the falling piece / the NEXT preview): the cells
     // (grid coords, y down — the rebuild key), the composited glow-mask
     // texture (updateGlowMask), and the world rect (y up) the mask maps to:
@@ -335,8 +339,8 @@ private:
     sk_sp<SkImage> m_fieldTex;
     uint32_t fieldW = 0, fieldH = 0;
     // The parsed brick/frame SVGs (loadBricks, once at init) and their
-    // rasterized textures (rasterizeBricks, re-run on every resize at the
-    // current board-cell pixel size). m_brickImgs is indexed by piece color
+    // rasterized textures (rasterizeBricks, once at init at the fullscreen
+    // reference size, mipmapped). m_brickImgs is indexed by piece color
     // (0..6); m_frameImg is the golden frame. Null when the SVGs could not
     // be loaded (the pieces then render as solid-color quads from the font
     // atlas, and the ghost as the dimmed gem).
@@ -365,9 +369,12 @@ private:
     // The glow box (res/brick-glowing.svg, 300x300 viewBox — its gem matches
     // the 220x219 brick art, centered, with the blurred halo extending past
     // it): only the "Firebase 0" layer of the file is rasterized (renderNode),
-    // into m_glowBoxImg at the cell size (with a margin so the blur tails are
-    // not clipped), and composited into the per-shape glow masks. Optional: a
-    // missing glow SVG only drops the glow (the pieces render as before).
+    // into m_glowBoxImg at the fullscreen reference cell size (with a margin
+    // so the blur tails are not clipped), and composited into the per-shape
+    // glow masks. It stays a raster image on purpose: it is the COMPOSITION
+    // source of the masks (updateGlowMask draws it into a raster surface),
+    // never drawn on the GPU directly. Optional: a missing glow SVG only
+    // drops the glow (the pieces render as before).
     sk_sp<SkSVGDOM> m_glowDom;
     sk_sp<SkImage> m_glowBoxImg;
     // The same glow box rasterized at the NEXT preview's cell size (smaller
@@ -377,7 +384,8 @@ private:
     bool m_glowOk = false;
     // The sparklemasks: each "Firebase N" + "Sparkles N" layer pair
     // (N = 1..3) of res/brick-glowing.svg rasterized into ONE cached image
-    // (same box mapping as m_glowBoxImg; re-rasterized on resize). The
+    // (same box mapping as m_glowBoxImg; pre-rendered once at init,
+    // mipmapped — drawn directly on the GPU). The
     // pairs' content fills the box (centered), so a sparkle drawn centered on
     // a cube's center pops under that cube as-is. The popping sparkle effect
     // (below) draws them additively over the glow areas — the flame effect's
@@ -404,13 +412,13 @@ private:
     // the elapsed time — see glowFlicker).
     std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
 
-    // Debounce state for the SVG brick/frame/glow rasterization: while the
-    // window size keeps changing (drag-resize) the expensive re-rasterization
-    // is skipped and the existing textures are stretched to fit; it runs once
-    // the size has been stable for kRasterSettleMs (see render()).
-    std::chrono::steady_clock::time_point m_lastSizeChange{};
-    bool m_rasterDirty = false;    // textures don't match the current size
-    bool m_everRasterized = false; // the first rasterization is never deferred
+    // The world-to-pixel scale of the fullscreen reference (the primary
+    // monitor's min dimension / 26), set by rasterizeBricks at init: every
+    // SVG texture is pre-rendered for that scale (each dimension rounded up
+    // to a power of two, uploaded with a mip chain), and the glow masks
+    // compose at it too — so neither the textures nor the masks depend on
+    // the window size, and a resize never re-renders anything.
+    float m_refPxPerUnit = 0.0f;
 };
 
 }  // namespace tetris::frontend
