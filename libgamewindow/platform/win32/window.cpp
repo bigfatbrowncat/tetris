@@ -21,17 +21,8 @@
 //    normal frame — Present(1, 0): a vsync-paced flip that UPDATES the
 //                   displayed content (the game animates between resizes).
 //                   It leaves at most one flip in flight;
-//    resize — before ResizeBuffers, a "drain" present: the current scene
-//                   (the last rendered frame — re-blitting it, so no
-//                   regression to an older frame) is presented with the
-//                   POC's own pair: the Intel output's vblank waited first
-//                   (POC), then Present(0, DXGI_PRESENT_RESTART) — which
-//                   DISCARDS the in-flight flip of the previous Normal
-//                   present — then a blocking
-//                   Present(1, DXGI_PRESENT_DO_NOT_SEQUENCE): when the
-//                   buffers are resized, no present is outstanding (an
-//                   in-flight flip left across ResizeBuffers can land as a
-//                   glitch frame — flicker);
+//    resize — the "drain" present meant to precede ResizeBuffers is
+//                   currently disabled (see uiWindowResize);
 //    resize (WM_NCCALCSIZE), before returning —
 //                   Present(0, DXGI_PRESENT_RESTART) (discard outstanding
 //                   queued presents, queue the new-size frame ASAP) +
@@ -40,17 +31,17 @@
 //                   Intel output's vblank waited in between when the system
 //                   has an Intel GPU (POC: "immediate" rendering on Intel is
 //                   not actually immediate).
+//  ORDER OF A RESIZE FRAME: uiWindowResize only re-creates the scene texture;
+//  the swap chain keeps its old size while the scene is rendered. The blit
+//  then waits for the GPU, runs ResizeBuffers, draws the one quad and
+//  presents, so that nothing slow happens between ResizeBuffers and Present.
 //  The window has no GDI redirection surface (WS_EX_NOREDIRECTIONBITMAP) —
 //  what you see is the composition swap chain (FLIP_SEQUENTIAL, 2 back
 //  buffers, B8G8R8A8, AlphaMode IGNORE) bound to the window through a
 //  composition target/visual, created between the window's construction and
-//  its ShowWindow (as in the POC). On resize: the drain present (above) has
-//  fully displayed the in-flight flip, the pipeline state is cleared,
-//  ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG_
-//  GDI_COMPATIBLE) (safe — no flip is in flight and no back-buffer ref is
-//  live), the scene texture is (re)created,
-//  one frame at the new size is rendered + blitted, and the two presents
-//  land the window frame and its content in the same compositor update.
+//  its ShowWindow (as in the POC). On resize: the scene texture is
+//  re-created, one frame at the new size is rendered into it, then
+//  ResizeBuffers, the blit and the two presents follow (see above).
 //  Dragging the border resizes continuously, without flicker.
 //
 //  Threading (bgfx): the game runs on this (UI) thread. The renderer latches
@@ -174,6 +165,9 @@ struct Win {
     ID3D11DeviceContext* dctx = nullptr;
     IDXGISwapChain1* swapChain = nullptr;  // composition swap chain
     uint32_t scW = 0, scH = 0;             // current swap chain (back buffer) size
+    uint32_t sceneW = 0, sceneH = 0;       // current scene texture size
+    // Event query: tells when the GPU has finished the commands issued so far.
+    ID3D11Query* gpuDone = nullptr;
 
     // The full-window scene texture (this layer owns the storage): bgfx
     // renders the game into it (sceneRtv, which bgfx borrows and never
@@ -610,8 +604,76 @@ bool createD3D(uint32_t w, uint32_t h) {
     }
     g.scW = w; g.scH = h;
 
+    // The marker used by waitForGpu(). Created once: a resize must not spend
+    // time creating objects.
+    const D3D11_QUERY_DESC qd = {D3D11_QUERY_EVENT, 0};
+    hr = g.device->CreateQuery(&qd, &g.gpuDone);
+    if (FAILED(hr) || g.gpuDone == nullptr) {
+        fprintf(stderr, "[tetris] CreateQuery(EVENT) failed: 0x%08X\n", (unsigned)hr);
+        return false;
+    }
+
     if (!createBlitPipeline()) return false;
-    return createSceneTexture(w, h);
+    if (!createSceneTexture(w, h)) return false;
+    g.sceneW = w; g.sceneH = h;
+    return true;
+}
+
+// Block until the GPU has finished everything issued so far on the immediate
+// context.
+//
+// Why this is needed: D3D11 calls only queue work. flushAndSubmit() and Draw()
+// return while the GPU may still be busy. The resize present pair waits for a
+// vblank, which is not the same as waiting for the rendering: it is enough
+// when the frame is one textured quad (as in the POC), but a full Skia scene
+// may still be rendering when WM_NCCALCSIZE returns. The window would then
+// take its new size before the matching frame is ready.
+//
+// How it works: End() on an EVENT query puts a marker into the command stream,
+// and GetData() returns S_OK once the GPU has passed it. ANGLE draws through
+// this same immediate context, so the marker also covers Skia's work (which
+// must have been submitted first: see flushAndSubmit in the frontend).
+// This stalls the CPU, so it is used only on a size change.
+void waitForGpu() {
+    if (g.gpuDone == nullptr) return;
+    g.dctx->End(g.gpuDone);
+    // Flags 0 (not D3D11_ASYNC_GETDATA_DONOTFLUSH) lets GetData flush the
+    // command buffer; without a flush the marker might never reach the GPU and
+    // the loop would not end. S_FALSE means "not yet"; an error (device
+    // removed) also ends the loop. SwitchToThread gives up the time slice
+    // without the delay of a timed Sleep.
+    while (g.dctx->GetData(g.gpuDone, nullptr, 0, 0) == S_FALSE) SwitchToThread();
+}
+
+// Bring the swap chain to the size of the scene texture. Called only after the
+// scene at the new size has been rendered, so that nothing slow happens between
+// ResizeBuffers and the present.
+//
+// The order of a resize step matters:
+//   1. render the scene into the new-size texture  (slow; the swap chain is
+//                                                   not touched)
+//   2. wait for the GPU                            (slow part is now done)
+//   3. ResizeBuffers, one quad, present            (fast, like the POC)
+// The POC has no step 1 to speak of, so it can call ResizeBuffers first. Here,
+// resizing first would leave the whole scene rendering between ResizeBuffers
+// and the present, with the swap chain holding no finished frame of the new
+// size for all that time.
+//
+// Do not move this back into uiWindowResize: that runs BEFORE the scene is
+// drawn.
+bool resizeSwapChainToScene() {
+    if (g.scW == g.sceneW && g.scH == g.sceneH) return true;
+    waitForGpu();
+    // (POC: DXGI_FORMAT_UNKNOWN keeps the existing format,
+    // DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE as in reposition.)
+    HRESULT hr = g.swapChain->ResizeBuffers(0, g.sceneW, g.sceneH, DXGI_FORMAT_UNKNOWN,
+                                            DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
+    if (!checkPresentHr("ResizeBuffers", hr)) return false;
+    g.scW = g.sceneW; g.scH = g.sceneH;
+    // POC: re-find the Intel output on every resize (the window may have
+    // crossed a monitor boundary).
+    lookForIntelOutput();
+    return true;
 }
 
 // The three present sequences this layer uses (see the file header).
@@ -654,6 +716,7 @@ bool blitToSwapChain(PresentMode mode) {
         g.device == nullptr || g.sceneSrv == nullptr) {
         return false;
     }
+    if (mode != PresentMode::Drain && !resizeSwapChainToScene()) return false;
 
     // POC: the full-screen image state (viewport, vertex buffer, shaders,
     // texture, input layout, topology) — plus this layer's own blend and
@@ -685,19 +748,14 @@ bool blitToSwapChain(PresentMode mode) {
 
     // POC: "After this point and before swapChain->Present(), we should
     // render as fast as possible."
-    // Flip-model swap chain: render into the current back buffer. With
-    // BufferCount=2 the surface at index 0 is the scanned-out front on
-    // alternating frames, so a fixed GetBuffer(0) would write a surface that
-    // is never presented; GetCurrentBackBufferIndex gives the right one.
-    UINT bbIdx = 0;
-    IDXGISwapChain3* sc3 = nullptr;
-    if (SUCCEEDED(g.swapChain->QueryInterface(IID_PPV_ARGS(&sc3)))) {
-        bbIdx = sc3->GetCurrentBackBufferIndex();
-        sc3->Release();
-    }
+    // D3D11 flip model: always buffer 0. Buffers with higher indices are
+    // read-only, and the runtime rotates the underlying surfaces on every
+    // Present, so index 0 is the current back buffer each time. Picking an
+    // index with IDXGISwapChain3::GetCurrentBackBufferIndex is the D3D12
+    // model, where the application tracks the buffers itself.
     ID3D11Resource* bb = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
-    HRESULT hr = g.swapChain->GetBuffer(bbIdx, IID_PPV_ARGS(&bb));
+    HRESULT hr = g.swapChain->GetBuffer(0, IID_PPV_ARGS(&bb));
     if (FAILED(hr) || bb == nullptr) {
         return checkPresentHr("GetBuffer", hr);
     }
@@ -769,6 +827,7 @@ void releaseD3D() {
     if (g.blitSampler != nullptr) { g.blitSampler->Release(); g.blitSampler = nullptr; }
     if (g.blitBlend != nullptr) { g.blitBlend->Release(); g.blitBlend = nullptr; }
     if (g.blitRs != nullptr) { g.blitRs->Release(); g.blitRs = nullptr; }
+    if (g.gpuDone != nullptr) { g.gpuDone->Release(); g.gpuDone = nullptr; }
     if (g.swapChain != nullptr) { g.swapChain->Release(); g.swapChain = nullptr; }
     if (g.dctx != nullptr) { g.dctx->Release(); g.dctx = nullptr; }
     if (g.device != nullptr) { g.device->Release(); g.device = nullptr; }
@@ -778,6 +837,7 @@ void releaseD3D() {
     g.intelAdapter = nullptr;
     if (g.factory != nullptr) { g.factory->Release(); g.factory = nullptr; }
     g.scW = 0; g.scH = 0;
+    g.sceneW = 0; g.sceneH = 0;
     g.d3dDead = true;
 }
 
@@ -893,6 +953,12 @@ LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                     // completes the POC's two-present resize sequence.
                     // (This also fires during CreateWindow, before the D3D
                     // setup and before the driver exist — both guarded.)
+                    // The window still has its old size while this message is
+                    // being handled, so whatever we present before returning
+                    // is ready when the new size takes effect. The two calls
+                    // below are deliberately in this order: first the slow
+                    // part (game + scene, into an offscreen texture), then the
+                    // fast part (GPU wait, ResizeBuffers, quad, present).
                     if (g.frameDriver != nullptr) {
                         g.frameDriver(w, h, frameDt(), g.frameDriverUser);
                         g.frameDrivenThisPump = true;
@@ -931,12 +997,20 @@ void uiInit(void) {
     // process-wide SetProcessDPIAware on older systems.
     typedef BOOL (WINAPI* SetDpiCtxFn)(HANDLE);
     typedef BOOL (WINAPI* SetDpiAwareFn)(void);
-    HMODULE self = GetModuleHandleW(nullptr);
-    SetDpiCtxFn setCtx = self ? (SetDpiCtxFn)(void*)GetProcAddress(self, "SetProcessDpiAwarenessContext") : nullptr;
+    // The functions are looked up at run time so that the .exe still starts on
+    // systems that lack them. GetProcAddress searches the exports of the one
+    // module it is given, so it must be user32.dll, which exports them;
+    // GetModuleHandleW(nullptr) is our own .exe, where the lookup returns null
+    // and DPI awareness is silently never set.
+    // Without awareness, Windows bitmap-stretches the window on a scaled
+    // display (blurry), sizes are reported in virtualized units, and
+    // WM_DPICHANGED is not sent. This must run before any window is created.
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    SetDpiCtxFn setCtx = user32 ? (SetDpiCtxFn)(void*)GetProcAddress(user32, "SetProcessDpiAwarenessContext") : nullptr;
     if (setCtx != nullptr) {
         setCtx((HANDLE)(intptr_t)-4);  // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
     } else {
-        SetDpiAwareFn setAware = self ? (SetDpiAwareFn)(void*)GetProcAddress(self, "SetProcessDPIAware") : nullptr;
+        SetDpiAwareFn setAware = user32 ? (SetDpiAwareFn)(void*)GetProcAddress(user32, "SetProcessDPIAware") : nullptr;
         if (setAware != nullptr) setAware();
     }
 
@@ -1094,14 +1168,13 @@ void uiSetFrameDriver(UiFrameDriver cb, void* userData) {
 }
 
 void* uiWindowResize(uint32_t w, uint32_t h) {
-    // Resize the composition swap chain to (w, h) and (re)create the
-    // full-window scene texture (bgfx's render target + the blit's source);
-    // returns the (new) scene RTV — the renderer hands it to
+    // (Re)create the full-window scene texture (bgfx's render target + the
+    // blit's source); returns the (new) scene RTV — the renderer hands it to
     // bgfx::setPlatformData() + bgfx::reset(). Called on the UI thread
     // (single-threaded bgfx) on a size change, inside the frame driver
     // (before WM_NCCALCSIZE returns).
     if (g.d3dDead || g.swapChain == nullptr || g.device == nullptr) return nullptr;
-    if (w != g.scW || h != g.scH) {
+    if (w != g.sceneW || h != g.sceneH) {
         // The last Normal present (Present(1, 0)) leaves a flip in flight
         // until its vsync; ResizeBuffers must not run with one outstanding,
         // and a flip left across ResizeBuffers can land afterwards as a
@@ -1114,32 +1187,25 @@ void* uiWindowResize(uint32_t w, uint32_t h) {
         // presented, so nothing is in flight.)
         // EXPERIMENT: drain disabled to isolate the resize pulse cause.
         // if (g.presentedOnce && !blitToSwapChain(PresentMode::Drain)) return nullptr;
-        // ResizeBuffers requires that ALL outstanding references to the swap
-        // chain's buffers are released first (MSDN). Satisfied: the per-frame
-        // back-buffer RTV is released after each present, and the drain
-        // present above has completed (blocking), so no flip is in flight.
-        // Do NOT ClearState() the immediate context here: the ANGLE device
+        // The swap chain keeps its old size here: it is resized by the blit
+        // (resizeSwapChainToScene), after the new scene has been rendered.
+        // This function runs before that rendering, so a ResizeBuffers here
+        // would put the whole scene between ResizeBuffers and Present.
+        // That is why there are two sizes: sceneW/H (what is being rendered)
+        // and scW/H (what the swap chain holds). They differ only within a
+        // resize step, or after a failure, until a retry succeeds.
+        // Do NOT ClearState() the immediate context: the ANGLE device
         // context renders through this same context, and ANGLE caches its
         // D3D pipeline state — a ClearState() behind its back makes ANGLE
         // skip the re-binds its cache believes are still in place, so every
-        // draw after a resize rasterizes into nothing (only the clears,
-        // which re-bind, keep landing). Nothing needs clearing here anyway:
-        // the blit re-binds all of its own state each frame.
-        // (POC: DXGI_FORMAT_UNKNOWN keeps the existing format,
-        // DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE as in reposition.)
-        HRESULT hr = g.swapChain->ResizeBuffers(0, w, h, DXGI_FORMAT_UNKNOWN,
-                                                DXGI_SWAP_CHAIN_FLAG_GDI_COMPATIBLE);
-        if (!checkPresentHr("ResizeBuffers", hr)) return nullptr;
-        // The scene texture must match the new client size. (bgfx holds the
-        // old RTV pointer — it never releases it; the renderer re-points it
-        // at the new one. On failure the swap chain is already at the new
-        // size while g.scW/g.scH keep the old one, so the next frame
-        // retries this path.)
-        if (!createSceneTexture(w, h)) return nullptr;
-        g.scW = w; g.scH = h;
-        // POC: re-find the Intel output on every resize (the window may have
-        // crossed a monitor boundary).
-        lookForIntelOutput();
+        // draw after a resize rasterizes into nothing.
+        // (bgfx holds the old RTV pointer — it never releases it; the
+        // renderer re-points it at the new one.)
+        if (!createSceneTexture(w, h)) {
+            g.sceneW = 0; g.sceneH = 0;  // the next frame retries
+            return nullptr;
+        }
+        g.sceneW = w; g.sceneH = h;
     }
     return g.sceneRtv;
 }

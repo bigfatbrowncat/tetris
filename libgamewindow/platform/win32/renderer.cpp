@@ -228,7 +228,10 @@ bool Renderer::makeScenePbuffer(ID3D11RenderTargetView* rtv) {
 
     rtv->GetResource(reinterpret_cast<ID3D11Resource**>(&m_sceneTex));
     if (m_sceneTex == nullptr) return false;
-    m_sceneTex->AddRef();
+    // No AddRef here: GetResource has already added the reference that we own,
+    // and it is released exactly once (on the next resize or at shutdown). A
+    // second reference would keep every old window-sized texture alive, so GPU
+    // memory would grow with each step of a drag.
 
     // The pbuffer wraps the scene texture: ANGLE reads the texture's own
     // size and format (R8G8B8A8_UNORM is accepted) and requires it to live
