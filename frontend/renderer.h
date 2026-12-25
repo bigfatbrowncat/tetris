@@ -15,25 +15,29 @@
 //  The platform side — the GrDirectContext for the platform's backend
 //  (Vulkan / GL-on-ANGLE / Metal), the render surface (the offscreen image,
 //  the ANGLE pbuffer, the CAMetalLayer drawable), the resize path, the frame
-//  handover, the present sync, the screenshot capture — is the
-//  libgamewindow UI library's generic gamewindow::Renderer (ui/renderer.h),
-//  one implementation per platform:
+//  handover, the present sync — differs per UI library:
+//
+//  Linux (libpurist, TETRIS_USE_LIBPURIST): the frontend IS the libpurist
+//  contents handler — the Vulkan Skia overlay owns the GrDirectContext and
+//  the offscreen scene image (exported as a dma-buf, blitted 1:1 by the
+//  GTK4 GL area), and hands this class the scene canvas per frame
+//  (renderScene). endFrame/syncPresent are no-ops (the Skia adapter flushes
+//  after drawIntoSurface returns); the screenshot reads the overlay's scene
+//  surface back through Skia.
+//
+//  macOS / Windows (libgamewindow): this class OWNS a platform renderer
+//  (gamewindow::createRenderer()) and drives it — the frame flow is
+//  init -> resize -> prepare view -> scene build -> draw -> flush ->
+//  handover, with the platform hooks filling in the marked points:
 //
 //    libgamewindow/platform/cocoa/renderer.{h,mm}    gamewindow::platform::cocoa::Renderer
 //        Metal; Skia presents to the window (threaded mode).
-//    libgamewindow/platform/gtk/renderer.{h,cpp}     gamewindow::platform::gtk::Renderer
-//        Headless Vulkan; the scene renders into an offscreen image that is
-//        exported as a dma-buf and blitted 1:1 by the GTK GL area.
 //    libgamewindow/platform/win32/renderer.{h,cpp}   gamewindow::platform::win32::Renderer
 //        GL (GLES) on ANGLE over the UI layer's D3D11 device; the scene
 //        renders into the UI layer's scene texture (DirectComposition
 //        presentation).
 //
-//  Relationship: this class OWNS one platform renderer
-//  (gamewindow::createRenderer()) and drives it — the frame flow is
-//  init -> resize -> prepare view -> scene build -> draw -> flush ->
-//  handover, with the platform hooks filling in the marked points. The
-//  dependency is one-way: the game depends on libgamewindow, never the
+//  The dependency is one-way: the game depends on the UI library, never the
 //  other way around.
 // ============================================================================
 #pragma once
@@ -50,8 +54,13 @@
 
 #include "font.h"
 #include "tetris_backend.h"
+#ifndef TETRIS_USE_LIBPURIST
 #include "ui/renderer.h"
 #include "ui/window.h"
+#else
+#include <include/gpu/ganesh/GrDirectContext.h>
+namespace purist::graphics::skia { class SkiaOverlay; }  // full header in renderer.cpp
+#endif
 
 class SkSVGDOM;  // Skia's parsed SVG document (the brick/frame sources; the
                  // full header is only needed in renderer.cpp).
@@ -103,28 +112,57 @@ public:
     Renderer(const Renderer&) = delete;
     Renderer& operator=(const Renderer&) = delete;
 
+#ifndef TETRIS_USE_LIBPURIST
     // Create the platform's GPU context (through the libgamewindow platform
     // renderer this class owns, gamewindow::createRenderer()) on the given
     // native window data (handle + platform type; offscreen flag on the
-    // Linux and Windows composition paths), and build the common textures.
+    // Windows composition path), and build the common textures.
     bool init(const UiWindow* win);
+#else
+    // Build the common textures on the libpurist overlay's GrDirectContext
+    // (the Vulkan Skia overlay owns the context + the offscreen scene image;
+    // this class keeps a reference for the screenshot readback).
+    bool init(std::shared_ptr<purist::graphics::skia::SkiaOverlay> overlay);
+#endif
 
     // Destroy resources and shut the GPU down.
     void shutdown();
 
-    // Build the scene for this frame and draw it (does not end the frame).
-    // Returns false when nothing was drawn (the frame's surface is then
-    // whatever the previous frame left in it).
+    // Build the scene for this frame and draw it into `canvas` (does not end
+    // the frame). Returns false when nothing was drawn (the frame's surface
+    // is then whatever the previous frame left in it). Shared by every
+    // platform: the libgamewindow render() below wraps it with the
+    // platform's resize + surface handling; the libpurist frontend passes
+    // the overlay's scene canvas (renderScene).
+    bool renderScene(const TetrisBackend::Snapshot& s, uint32_t pixelW,
+                     uint32_t pixelH, SkCanvas* canvas);
+
+#ifndef TETRIS_USE_LIBPURIST
+    // Build the scene and draw it on the platform renderer's surface (the
+    // frame flow: resize -> prepare view -> scene build -> draw).
     bool render(const TetrisBackend::Snapshot& s, uint32_t pixelW, uint32_t pixelH);
+#endif
 
     // End the frame (submit the draws; then the platform's frame handover —
-    // on Linux the rendered frame is exported as a dma-buf and handed to
-    // the UI layer).
+    // on libgamewindow/Linux the rendered frame is exported as a dma-buf and
+    // handed to the UI layer). A no-op on libpurist: the Skia adapter
+    // flushAndSubmits the context right after drawIntoSurface returns, and
+    // the overlay presents the scene image as a dma-buf itself.
     void endFrame();
 
     // Block until the frame submitted by the preceding endFrame() has been
-    // presented to the native surface.
+    // presented to the native surface. A no-op on libpurist (the dma-buf
+    // handover is synchronous inside the frame callback).
     void syncPresent();
+#ifdef TETRIS_USE_LIBPURIST
+    // No-ops on libpurist: the synchronous-resize path (a blocked UI thread
+    // waiting for one presented frame) only exists on the libgamewindow
+    // platforms — macOS moves the frame's present to the UI thread
+    // (uiPresentFrame) so it commits with the window's new bounds; the other
+    // platforms present with the frame.
+    void setSyncResize(bool) {}
+    void uiPresentFrame() {}
+#else
     // Mark the NEXT render()/endFrame() as a synchronous resize frame (the UI
     // thread is blocked in repaintSynchronous waiting for exactly this frame
     // to be presented). The platform renderer's hooks (m_syncResizeFrame,
@@ -140,11 +178,19 @@ public:
     // was no drawable). No-op on the other platforms (their present already
     // lands with the frame).
     void uiPresentFrame() { m_plat->uiPresentFrame(); }
+#endif
 
-    // Ask for a screenshot (via the platform's capture path).
+    // Ask for a screenshot: on libgamewindow the platform's capture path;
+    // on libpurist the overlay's scene surface is flushed, read back
+    // through Skia and written as a BMP (frontend/renderer.cpp).
     void requestScreenShot(const char* path);
 
 private:
+    // The common texture setup (called from both init() overloads): the font
+    // atlas, the field artwork, the brick/frame SVG raster cache and the
+    // digit textures — all uploaded through gr().
+    bool initTextures();
+
     // --- scene construction (all from the Snapshot; defined in renderer.cpp)
     // Append a textured quad to v: (x0,y0)-(x1,y1) in world (y up), uv the
     // atlas rect (v down), r,g,b the modulation color, grow the per-side
@@ -315,12 +361,30 @@ private:
     // --- state ---------------------------------------------------------------
     bool ok = false;
 
+#ifndef TETRIS_USE_LIBPURIST
     // The platform renderer (libgamewindow, ui/renderer.h): owns the
     // GrDirectContext and the render surface, implements the per-OS hooks
     // (init / resize / prepareView / present / sync / screenshot); obtained
     // from gamewindow::createRenderer() (one implementation per platform,
     // linked from the gamewindow library).
     std::unique_ptr<gamewindow::Renderer> m_plat;
+#else
+    // The libpurist Vulkan Skia overlay (owned by the contents-handler
+    // adapter; this class keeps a reference): its GrDirectContext drives
+    // texture creation, its scene surface is the screenshot source.
+    sk_sp<GrDirectContext> m_gr;
+    std::shared_ptr<purist::graphics::skia::SkiaOverlay> m_overlay;
+#endif
+
+    // The GrDirectContext the textures are created with: the platform
+    // renderer's (libgamewindow) or the overlay's (libpurist).
+    GrDirectContext* gr() const {
+#ifdef TETRIS_USE_LIBPURIST
+        return m_gr.get();
+#else
+        return m_plat->gr();
+#endif
+    }
 
     // Frame scene assembly: text/HUD (font atlas), the golden frames
     // (frame SVG texture), and the brick gems (per-color SVG textures —

@@ -37,13 +37,17 @@
 #  depends on gamewindow, never the other way around.
 #
 #  Build:
-#    cmake -S . -B build
+#    cmake -G Ninja -S . -B build
 #    cmake --build build            # ./build/tetris(.exe)
-#    (multi-config generators, e.g. Visual Studio: --build build --config Release)
-#    Use the Ninja generator (or Visual Studio on Windows): the skia-world
-#    build stage is wired through the generators' per-file dependency rules,
-#    which Unix Makefiles does not have (the Skia libs are link prerequisites
-#    with no per-file rule, so make fails with "No rule to make target ...").
+#    (multi-config generators, e.g. Ninja Multi-Config: --build build --config Release)
+#    Use the Ninja generator (or Ninja Multi-Config) on every platform: the
+#    skia-world build stage is wired through the generator's per-file
+#    dependency rules (the Skia libs are link inputs whose producing rule is
+#    the build-stage custom command). Unix Makefiles does not have them (the
+#    link fails with "No rule to make target ..."), and neither does the
+#    Visual Studio generator — MSBuild orders only by project references, so
+#    the plain .lib paths on the link line never pull in the skia-world
+#    build, and the first link fails with LNK1181 (e.g. angle_common.lib).
 #    The Skia GPU backend is chosen with -DSKIA_BACKEND=<backend>:
 #    vulkan|gles on Linux (default vulkan), angle-dx11 on Windows,
 #    metal on macOS — see libgamewindow/CMakeLists.txt.
@@ -51,9 +55,14 @@
 #  All generated files (the executable) are written only inside the build
 #  directory; the build never touches the source tree.
 #
-#  Windows toolchain: configure with a VS 2022 (Build Tools) compiler, e.g.
-#    cmake -G "Visual Studio 17 2022" -A x64 -S . -B build
-#  Skia/ANGLE are built with the dynamic CRT (/MD), so the app uses it too.
+#  Windows toolchain: the Ninja generator + the VS 2022 (Build Tools) MSVC
+#  compiler — from an "x64 Native Tools Command Prompt for VS 2022" (or
+#  after vcvars64.bat) so cl.exe/link.exe are on PATH, with ninja and
+#  python on PATH, e.g.
+#    cmake -G Ninja -DCMAKE_BUILD_TYPE=Release -S . -B build
+#    cmake --build build
+#  Skia/ANGLE are built with the *static* CRT (/MT; /MTd for Debug) — the
+#  app matches per configuration (CMAKE_MSVC_RUNTIME_LIBRARY below).
 #
 #  The renderer threading contract (which thread owns the renderer per
 #  platform, and where the GPU submits happen) is documented in
@@ -97,10 +106,28 @@ if(WIN32)
 endif()
 
 # ----------------------------------------------------------------------------
-#  libgamewindow — the cross-platform UI static library (window/input +
-#  the per-OS Skia renderer hooks + the prebuilt Skia third-party).
+#  UI library — platform-specific:
+#
+#    Linux:   libpurist — the WindowGTK4 display backend (GTK4 window +
+#             GLES2 GL area that blits the frame) + the Vulkan Skia overlay
+#             (headless scene rendering, dma-buf frame export). Configured
+#             through the three PURIST_* cache options below; the prebuilt
+#             Vulkan Skia libraries (third-party/skia-world/out/static-
+#             release) are reused — no SKIA_OUT_DIR, no Skia rebuild.
+#    macOS / Windows: libgamewindow (the C API + the per-OS renderer hooks)
+#             — unchanged until those platforms move to libpurist.
 # ----------------------------------------------------------------------------
-add_subdirectory(libgamewindow)
+if(UNIX AND NOT APPLE)
+    set(PURIST_DISPLAY_PLATFORM "WindowGTK4" CACHE STRING "")
+    set(PURIST_GRAPHICS_BACKEND "Vulkan" CACHE STRING "")
+    set(PURIST_SKIA_BACKEND "vulkan" CACHE STRING "")
+    add_subdirectory(libpurist)
+    set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
+    set(TETRIS_USE_LIBPURIST ON)
+else()
+    add_subdirectory(libgamewindow)
+    set(TETRIS_UI_LIBS gamewindow)
+endif()
 
 # ----------------------------------------------------------------------------
 #  tetrisback — game logic (no UI, no OS)
@@ -112,10 +139,10 @@ target_include_directories(tetrisback PUBLIC
 
 # ----------------------------------------------------------------------------
 #  tetrisfront — the game's platform-agnostic Skia scene renderer + game loop.
-#  The renderer drives the libgamewindow platform renderer (gamewindow::
-#  Renderer, ui/renderer.h) through the cross-platform Skia API; the per-OS
-#  GPU/surface setup and the presentation live in libgamewindow's platform
-#  renderers, constructed by the gamewindow::createRenderer() factory.
+#  The renderer drives the platform UI library through the cross-platform
+#  Skia API: on Linux the libpurist Skia overlay (the scene canvas is handed
+#  to the frontend per frame), on macOS/Windows the libgamewindow platform
+#  renderer (gamewindow::Renderer, ui/renderer.h).
 # ----------------------------------------------------------------------------
 add_library(tetrisfront STATIC
     frontend/renderer.cpp
@@ -123,22 +150,30 @@ add_library(tetrisfront STATIC
 target_include_directories(tetrisfront PUBLIC
     ${PROJECT_SOURCE_DIR}/frontend # font.h, renderer.h
     ${PROJECT_SOURCE_DIR}/backend) # tetris_backend.h
+if(TETRIS_USE_LIBPURIST)
+    # The frontend IS the libpurist contents handler (TetrisFrontend): the
+    # Skia handler headers come in through tetris_frontend.h.
+    target_compile_definitions(tetrisfront PUBLIC TETRIS_USE_LIBPURIST=1)
+    # SkiaOverlay.h includes <Resource.h> from the embed-resource dir
+    # (libpurist adds it directory-scoped; outer targets need it explicitly).
+    target_include_directories(tetrisfront PUBLIC
+        ${PROJECT_SOURCE_DIR}/libpurist/third-party/embed-resource)
+endif()
 target_link_libraries(tetrisfront PUBLIC
     tetrisback
-    gamewindow)   # ui/window.h + the Skia includes/libraries
+    ${TETRIS_UI_LIBS})
 
 # ----------------------------------------------------------------------------
-#  tetris — executable (main.cpp; the window + platform renderer is
-#  gamewindow, the game renderer + loop is tetrisfront).
+#  tetris — executable (main.cpp; the window + presentation is the UI
+#  library, the game renderer + loop is tetrisfront).
 #
-#  A plain one-way dependency: tetrisfront uses gamewindow's ui/window.h C
-#  API and its gamewindow::Renderer interface (createRenderer factory);
-#  gamewindow knows nothing about the game.
+#  A plain one-way dependency: tetrisfront uses the UI library's window /
+#  frame APIs; the UI library knows nothing about the game.
 # ----------------------------------------------------------------------------
 add_executable(tetris main.cpp)
 target_link_libraries(tetris PRIVATE
     tetrisfront
-    gamewindow)
+    ${TETRIS_UI_LIBS})
 
 if(WIN32)
     # Release builds run without a console window (WINDOWS subsystem); Debug

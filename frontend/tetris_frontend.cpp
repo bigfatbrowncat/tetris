@@ -1,6 +1,10 @@
 // TetrisFrontend implementation: game loop over TetrisBackend + Renderer.
-// Platform-agnostic: the Renderer drives the libgamewindow platform renderer
-// (gamewindow::createRenderer, see frontend/renderer.h).
+// Linux (TETRIS_USE_LIBPURIST): the frontend IS the libpurist contents
+// handler — chooseMode() inits the renderer, drawIntoSurface() runs one game
+// iteration per frame inside the GTK4 backend's render callback (the scene
+// canvas comes from the Vulkan Skia overlay). macOS/Windows: the Renderer
+// drives the libgamewindow platform renderer (gamewindow::createRenderer,
+// see frontend/renderer.h).
 #include "tetris_frontend.h"
 
 #include "renderer.h"
@@ -21,6 +25,7 @@ void TetrisFrontend::pushKey(TetrisBackend::Key k, bool down) {
     m_keys.push_back({k, down});
 }
 
+#ifndef TETRIS_USE_LIBPURIST
 void TetrisFrontend::setWindowSize(uint32_t w, uint32_t h) {
     const uint32_t oldW = m_pxW.load();
     const uint32_t oldH = m_pxH.load();
@@ -89,12 +94,14 @@ void TetrisFrontend::uiShutdownRequested() {
     }
     m_shutdownCv.notify_one();
 }
+#endif  // !TETRIS_USE_LIBPURIST
 
-bool TetrisFrontend::start(const UiWindow* win) {
-    if (m_initDone) return true;
-    if (!m_renderer->init(win)) return false;
-    m_initDone = true;
-
+// The env hooks, read once at startup (shared by start() and chooseMode()):
+//   TETRIS_SMOKE_TEST      — run exactly N frames, then stop
+//   TETRIS_SCREENSHOT(_PATH) — save a BMP at frame N (default: near the end)
+//   TETRIS_KEYLOG          — record every key/game event (write)
+//   TETRIS_REPLAY          — replay a recorded key/event log (live input off)
+void TetrisFrontend::initEnvHooks() {
     if (const char* e = ::getenv("TETRIS_SMOKE_TEST")) m_smokeFrames = atoi(e);
     if (m_smokeFrames < 0) m_smokeFrames = 0;
     if (m_smokeFrames) fprintf(stderr, "[tetris] smoke test: %d frames\n", m_smokeFrames);
@@ -132,11 +139,105 @@ bool TetrisFrontend::start(const UiWindow* win) {
                     m_replay.size(), e);
         }
     }
-
-    return true;
 }
 
-void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
+#ifndef TETRIS_USE_LIBPURIST
+bool TetrisFrontend::start(const UiWindow* win) {
+    if (m_initDone) return true;
+    if (!m_renderer->init(win)) return false;
+    m_initDone = true;
+    initEnvHooks();
+    return true;
+}
+#else
+// The window-size mode proposed by chooseMode(): a plain (width, height)
+// pair. The WindowGTK4 backend reads getWidth()/getHeight() to size the
+// window before mapping it (the refresh rate is the compositor's frame
+// clock — getFreq() is unused there).
+class TetrisMode : public purist::graphics::Mode {
+public:
+    TetrisMode(uint32_t w, uint32_t h) : m_w(w), m_h(h) {}
+    uint32_t getWidth() const override { return m_w; }
+    uint32_t getHeight() const override { return m_h; }
+    float getFreq() const override { return 60.0f; }
+private:
+    uint32_t m_w, m_h;
+};
+
+std::shared_ptr<purist::graphics::Mode> TetrisFrontend::chooseMode(
+    std::shared_ptr<pgs::SkiaOverlay> skiaOverlay,
+    const std::list<std::shared_ptr<purist::graphics::Mode>>& modes,
+    bool supportsCustom) {
+    (void)supportsCustom;  // the Window* platforms always pass true
+    // TETRIS_WINDOW_SIZE="w h" (test hook, like TETRIS_SMOKE_TEST): the
+    // window size in device pixels; absent/bad -> the backend's default mode
+    // (640x640, modes.front()).
+    uint32_t winW = 0, winH = 0;
+    if (const char* e = ::getenv("TETRIS_WINDOW_SIZE")) {
+        if (sscanf(e, "%u %u", &winW, &winH) == 2 && winW >= 32 && winH >= 32) {
+            fprintf(stderr, "[tetris] window size override: %ux%u\n", winW, winH);
+        } else {
+            fprintf(stderr, "[tetris] bad TETRIS_WINDOW_SIZE '%s' (want 'w h'); "
+                            "using the default\n", e);
+            winW = winH = 0;
+        }
+    }
+
+    // Initialize the renderer on the overlay's GrDirectContext BEFORE the
+    // window is created (the Vulkan stack is up at this point; the overlay is
+    // owned by the contents-handler adapter — the renderer keeps a reference).
+    if (!m_renderer->init(std::move(skiaOverlay))) {
+        fprintf(stderr, "[tetris] renderer init failed\n");
+        return nullptr;  // the backend turns this into a logic_error
+    }
+    m_initDone = true;
+    initEnvHooks();
+
+    if (winW && winH) return std::make_shared<TetrisMode>(winW, winH);
+    return modes.empty() ? std::make_shared<TetrisMode>(640, 640)
+                         : modes.front();
+}
+
+void TetrisFrontend::drawIntoSurface(
+    std::shared_ptr<purist::graphics::Display> display,
+    std::shared_ptr<pgs::SkiaOverlay> skiaOverlay,
+    int pixelW, int pixelH, SkCanvas& canvas, bool refreshed) {
+    (void)display; (void)skiaOverlay; (void)refreshed;
+    if (!m_initDone) return;
+
+    // Frame dt (libgamewindow parity): steady-clock deltas between the
+    // backend's frame callbacks; the first frame's dt is 0.
+    using clock = std::chrono::steady_clock;
+    const int64_t nowNs =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            clock::now().time_since_epoch()).count();
+    double dt = 0.0;
+    if (m_lastFrameNs != 0)
+        dt = double(nowNs - (int64_t)m_lastFrameNs) * 1e-9;
+    m_lastFrameNs = (uint64_t)nowNs;
+
+    // Quit before drawing (the quit key landed on the previous frame, or the
+    // smoke test already ended): stop the event loop right away.
+    if (m_stop.load() || m_backend.quitRequested()) {
+        if (auto p = m_platform.lock()) p->stop();
+        return;
+    }
+
+    // One game iteration: input drain, backend update, scene draw into the
+    // overlay's canvas (doFrame), the screenshot/smoke hooks.
+    doFrame((uint32_t)pixelW, (uint32_t)pixelH, dt, &canvas);
+
+    // Smoke test ended / quit key: stop the event loop — the backend checks
+    // shouldQuit() after this iteration and Platform::run() returns (main()
+    // then calls shutdownNow() while the libpurist stack is still alive).
+    if (m_stop.load() || m_backend.quitRequested()) {
+        if (auto p = m_platform.lock()) p->stop();
+    }
+}
+#endif  // TETRIS_USE_LIBPURIST
+
+void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
+                             SkCanvas* canvas) {
     // Replay: feed the recorded key events at their recorded game times
     // (before the update, like the original run's pushes). Live input is
     // ignored in replay mode so the run stays deterministic.
@@ -190,7 +291,14 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
     }
     m_prev = s;
     m_havePrev = true;
+#ifdef TETRIS_USE_LIBPURIST
+    // The libpurist mode draws into the overlay's scene canvas (handed in by
+    // the GTK4 backend's frame callback); the overlay re-creates it on
+    // resize, so there is nothing to resize here.
+    m_renderer->renderScene(s, pixelW, pixelH, canvas);
+#else
     m_renderer->render(s, pixelW, pixelH);
+#endif
     m_renderer->endFrame();
     // On a synchronous resize, wait until this frame's present has been
     // committed before waking repaintSynchronous(): on macOS the present is
@@ -215,6 +323,7 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt) {
     if (m_smokeFrames > 0 && --m_smokeFrames == 0) m_stop.store(true);
 }
 
+#ifndef TETRIS_USE_LIBPURIST
 void TetrisFrontend::run(const UiWindow* win) {
     if (!start(win)) {
         m_loopDone.store(true);
@@ -259,7 +368,7 @@ void TetrisFrontend::run(const UiWindow* win) {
     m_done.store(true);
 }
 
-// --- callback mode (Linux GTK GL area, Windows) ------------------------------
+// --- callback mode (Windows composition window) ------------------------------
 
 bool TetrisFrontend::init(const UiWindow* win) {
     return start(win);
@@ -276,7 +385,12 @@ void TetrisFrontend::frame(uint32_t pixelW, uint32_t pixelH, double dt) {
         m_loopDone.store(true);
     }
 }
+#endif  // !TETRIS_USE_LIBPURIST
 
+// Shared by all modes: tear everything down (save the high score, release the
+// renderer's GPU resources). On libpurist main() calls this right after
+// Platform::run() returns — while the libpurist stack (the Vulkan device, the
+// overlay's GrDirectContext) is still alive.
 void TetrisFrontend::shutdownNow() {
     if (!m_initDone) {
         m_loopDone.store(true);

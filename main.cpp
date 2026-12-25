@@ -1,28 +1,32 @@
 // ============================================================================
-//  Tetris — entry point (platform-neutral wiring).
+//  Tetris — entry point (platform-specific wiring).
 //  ---------------------------------------------------------------------------
-//  Everything OS-specific lives in the libgamewindow UI library
-//  (libgamewindow/platform/cocoa/ on macOS, libgamewindow/platform/gtk/
-//  on Linux, libgamewindow/platform/win32/ on Windows): window creation,
-//  event pumping, key mapping, and the platform renderer (the concrete
+//  Linux (libpurist): the window + event pump is libpurist's WindowGTK4
+//  display backend (GTK4 window; the frame is a Vulkan-rendered dma-buf
+//  blitted by a GLES2 GL area), the game runs inside the backend's frame
+//  callback through the frontend's drawIntoSurface() (the frontend IS the
+//  libpurist contents handler). This file wires the platform + the keyboard
+//  (GDK keysyms -> backend keys) and tears everything down after the event
+//  loop returns.
+//
+//  macOS / Windows (libgamewindow): everything OS-specific lives in the
+//  libgamewindow UI library (libgamewindow/platform/cocoa/,
+//  libgamewindow/platform/win32/): window creation, event pumping, key
+//  mapping, and the platform renderer (the concrete
 //  gamewindow::platform::<os>::Renderer behind the generic
 //  gamewindow::Renderer interface, ui/renderer.h — which the game's
 //  tetris::frontend::Renderer owns and drives).
-//  Game logic is the backend (libtetrisback); the Skia game loop and the
-//  common renderer are the frontend (libtetrisfront). This file only wires
-//  UI events into the frontend.
 //
-//  Two frontend modes:
+//  Two libgamewindow frontend modes:
 //    - Threaded (macOS): a dedicated game thread owns the renderer
 //      (init/frame/shutdown); the UI thread pumps events and must never
 //      render. The renderer presents to the window directly (Metal).
-//    - Callback (Linux, both X11 and Wayland): the UI layer is a GtkGLArea
-//      (the glsync design). The game runs on the UI thread inside the GL
-//      area's render callback — once per displayed frame, paced by the
-//      compositor's frame clock. Skia (headless Vulkan, single-threaded)
-//      renders the scene into an offscreen image; the UI layer imports it
-//      per frame (dma-buf) and presents it as a full-frame quad in the GL
-//      area. No CPU copy anywhere.
+//    - Callback (Windows composition window): the game runs on the UI thread,
+//      driven from the composition window's frame callback (paced by the
+//      vsync present; GL on ANGLE over the UI's D3D11 device).
+//
+//  Game logic is the backend (libtetrisback); the Skia game loop and the
+//  common renderer are the frontend (libtetrisfront).
 //
 //  Controls:
 //    Arrow keys / A D : move left / right
@@ -41,6 +45,101 @@
 //  (rotate CW) repeats at 75% of the movement frequency). The system's key
 //  auto-repeat is ignored (its delay and rate vary from system to system).
 // ============================================================================
+
+#ifdef TETRIS_USE_LIBPURIST
+
+#include "tetris_frontend.h"
+
+#include <purist/Platform.h>
+#include <purist/graphics/VisualProvider.h>
+#include <purist/input/KeyboardHandler.h>
+
+#include <cstdio>
+#include <memory>
+
+using namespace tetris;           // TetrisBackend
+using namespace tetris::frontend; // TetrisFrontend
+
+namespace p   = purist;
+namespace pg  = purist::graphics;
+namespace pi  = purist::input;
+namespace pgs = purist::graphics::skia;
+
+// Keyboard: the WindowGTK4 backend forwards the window's GDK key events to
+// the KeyboardHandler (layoutCode = xkb keysym; the backend deduplicates the
+// system's key auto-repeat — repeat == true on the re-fires of a held key —
+// and flushes the held keys when the window loses focus). Map the keysyms to
+// backend keys and push them into the frontend (port of libgamewindow's
+// gtk/mapKey: the literal values are the xkb keysym codes, no GTK includes
+// needed here).
+class TetrisKeyboard : public pi::KeyboardHandler {
+public:
+    explicit TetrisKeyboard(std::shared_ptr<TetrisFrontend> frontend)
+        : m_frontend(std::move(frontend)) {}
+
+    void onKeyPress(pi::Keyboard&, pi::LayoutCode layoutCode, pi::RawCode,
+                    pi::Modifiers, pi::Leds, bool repeat) override {
+        if (repeat) return;  // auto-repeat: the game's own repeater paces held keys
+        if (const auto k = mapKey(layoutCode); k != TetrisBackend::Key::None)
+            m_frontend->pushKey(k, true);
+    }
+
+    void onKeyRelease(pi::Keyboard&, pi::LayoutCode layoutCode, pi::RawCode,
+                      pi::Modifiers, pi::Leds) override {
+        if (const auto k = mapKey(layoutCode); k != TetrisBackend::Key::None)
+            m_frontend->pushKey(k, false);
+    }
+
+private:
+    static TetrisBackend::Key mapKey(pi::LayoutCode keysym) {
+        switch (keysym) {
+            case 0xff51: case 0x61: return TetrisBackend::Key::Left;   // Left, a
+            case 0xff53: case 0x64: return TetrisBackend::Key::Right;  // Right, d
+            case 0xff54: case 0x73: return TetrisBackend::Key::Down;   // Down, s
+            case 0xff52: case 0x77: case 0x78:
+                return TetrisBackend::Key::RotateCW;                   // Up, w, x
+            case 0x7a: return TetrisBackend::Key::RotateCCW;           // z
+            case 0x20: return TetrisBackend::Key::HardDrop;            // space
+            case 0x70: return TetrisBackend::Key::Pause;               // p
+            case 0x72: return TetrisBackend::Key::Restart;             // r
+            case 0x71: case 0xff1b: return TetrisBackend::Key::Quit;   // q, Escape
+            default:   return TetrisBackend::Key::None;
+        }
+    }
+
+    std::shared_ptr<TetrisFrontend> m_frontend;
+};
+
+int main() {
+    try {
+        // The frontend IS the contents handler (chooseMode negotiates the
+        // window size — TETRIS_WINDOW_SIZE — and initializes the renderer;
+        // drawIntoSurface runs the game per frame). The Platform owns the
+        // event loop; the window size is the mode chooseMode() returns.
+        auto frontend = std::make_shared<TetrisFrontend>();
+        auto purist = std::make_shared<p::Platform>();
+        auto keyboard = std::make_shared<TetrisKeyboard>(frontend);
+        auto handler = std::make_shared<pgs::DisplayContentsHandlerForSkia>(
+            frontend, purist->getGraphicsBackend());
+        auto provider = pg::createVisualProvider(
+            handler, purist->getGraphicsBackend(), purist->getDisplayPlatform(),
+            keyboard);
+
+        frontend->setPlatform(purist);
+        purist->run({ provider });
+
+        // The event loop ended (smoke test / quit key / window close): tear
+        // the renderer + GPU down NOW, while the libpurist stack (Vulkan
+        // device, overlay's GrDirectContext) is still alive.
+        frontend->shutdownNow();
+        return 0;
+    } catch (const std::exception& ex) {
+        fprintf(stderr, "[tetris] FATAL: %s\n", ex.what());
+        return 1;
+    }
+}
+
+#else  // macOS / Windows — libgamewindow
 
 #include "tetris_frontend.h"
 #include "ui/window.h"
@@ -72,9 +171,9 @@ static void onFrameSync(uint32_t w, uint32_t h, void* user) {
     fe->repaintSynchronous(w, h);
 }
 
-// The GL area's render callback driver (Linux): one game iteration with the
-// new pixel size; the scene lands in the shared texture, which the UI layer
-// presents as a full-frame quad right after this returns.
+// The frame callback driver (Windows composition window): one game iteration
+// with the new pixel size; the scene lands in the shared texture, which the
+// UI layer presents right after this returns.
 static void onFrameDriver(uint32_t w, uint32_t h, double dt, void* user) {
     TetrisFrontend* fe = static_cast<TetrisFrontend*>(user);
     fe->frame(w, h, dt);
@@ -102,8 +201,8 @@ int main() {
     uiSetFrameSyncCallback(&onFrameSync, &frontend);
 
     if (window->offscreen) {
-        // Linux GL area path: the game runs on this (UI) thread, driven from
-        // the GL area's render callback. The renderer is single-threaded and
+        // Windows composition path: the game runs on this (UI) thread, driven
+        // from the frame callback. The renderer is single-threaded and
         // must be initialized on this thread before the first callback
         // renders.
         if (!frontend.init(window)) {
@@ -143,3 +242,5 @@ int main() {
     uiShutdown();
     return 0;
 }
+
+#endif  // TETRIS_USE_LIBPURIST

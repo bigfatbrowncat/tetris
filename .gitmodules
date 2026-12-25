@@ -1,3 +1,6 @@
 [submodule "libgamewindow/third-party/skia-world"]
 	path = libgamewindow/third-party/skia-world
 	url = ../skia-world
+[submodule "libpurist"]
+	path = libpurist
+	url = ../libpurist

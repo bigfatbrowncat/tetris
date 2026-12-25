@@ -1,26 +1,34 @@
 // ============================================================================
 //  TetrisFrontend — the Skia-based frontend.
 //  ---------------------------------------------------------------------------
-//  Owns the game loop: drives a TetrisBackend and a Renderer. Two modes:
+//  Owns the game loop: drives a TetrisBackend and a Renderer. Three modes:
+//
+//  libpurist (Linux, TETRIS_USE_LIBPURIST): the frontend IS the libpurist
+//  contents handler (SkiaDisplayContentsHandler) — chooseMode() negotiates
+//  the window size and initializes the renderer before the window is
+//  created, drawIntoSurface() runs one game iteration per frame inside the
+//  WindowGTK4 backend's render callback (the Vulkan Skia overlay owns the
+//  scene surface; the frontend draws into the canvas it is handed). The
+//  platform's event loop is stopped when the smoke test ends or the game
+//  quits; shutdownNow() tears everything down after the loop returns.
 //
 //  Threaded (macOS): run() runs the loop on a dedicated (API) thread; the UI
 //  thread pushes logical keys and window size and polls done(). The Skia
 //  renderer draws inline on the game thread (there is no separate render
 //  thread to coordinate with).
 //
-//  Callback (Linux GTK GL area, Windows composition window): the game runs
-//  on the UI thread, driven from the GL area's render callback (Linux, paced
-//  by the compositor's frame clock) or uiPumpEvents (Windows, paced by the
-//  vsync present). init() prepares the renderer single-threaded on the UI
-//  thread, frame() runs one update+render iteration inside the callback, and
-//  shutdownNow() tears everything down. The two communicate through atomics
-//  and a small mutex-guarded key queue.
+//  Callback (Windows composition window): the game runs on the UI thread,
+//  driven from the composition window's frame callback (paced by the vsync
+//  present). init() prepares the renderer single-threaded on the UI thread,
+//  frame() runs one update+render iteration inside the callback, and
+//  shutdownNow() tears everything down. The modes communicate through
+//  atomics and a small mutex-guarded key queue.
 //
-//  This class is platform-agnostic: all the platform-specific rendering
-//  lives in the libgamewindow UI library (platform/<os>/renderer.*, which
-//  provide the concrete gamewindow::platform::<os>::Renderer behind the
-//  generic gamewindow::Renderer interface that the game's Renderer
-//  (frontend/renderer.h) owns and drives).
+//  The macOS/Windows modes drive the libgamewindow UI library
+//  (platform/<os>/renderer.*, the concrete gamewindow::platform::<os>::
+//  Renderer behind the generic gamewindow::Renderer interface that the
+//  game's Renderer (frontend/renderer.h) owns); the libpurist mode is
+//  documented in frontend/renderer.h.
 // ============================================================================
 #pragma once
 
@@ -34,18 +42,90 @@
 #include <vector>
 
 #include "tetris_backend.h"
+#ifndef TETRIS_USE_LIBPURIST
 #include "ui/window.h"
+#else
+#include <list>
+#include <string>
+
+#include <SkCanvas.h>
+#include <purist/Platform.h>
+#include <purist/graphics/Display.h>
+#include <purist/graphics/Mode.h>
+#include <purist/graphics/skia/DisplayContentsSkia.h>
+namespace pgs = purist::graphics::skia;  // the contents-handler namespace
+#endif
+
+class SkCanvas;  // doFrame's optional canvas (the full header is included
+                 // above under TETRIS_USE_LIBPURIST; a forward declaration
+                 // is all the libgamewindow modes need).
 
 namespace tetris::frontend {
 
 class Renderer;
 
-class TetrisFrontend {
+class TetrisFrontend
+#ifndef TETRIS_USE_LIBPURIST
+    // The libgamewindow modes: not a libpurist handler (plain class).
+#else
+    // The libpurist mode: the frontend IS the contents handler — the Skia
+    // adapter (DisplayContentsHandlerForSkia) calls chooseMode() to negotiate
+    // the window size / init the renderer before the window is created, and
+    // drawIntoSurface() every frame from the GTK4 backend's render callback.
+    : public pgs::SkiaDisplayContentsHandler
+#endif
+{
 public:
     TetrisFrontend();
     ~TetrisFrontend();
     TetrisFrontend(const TetrisFrontend&) = delete;
     TetrisFrontend& operator=(const TetrisFrontend&) = delete;
+
+    // --- shared by all modes --------------------------------------------------
+    // A key state change from the UI layer (down = the key was pressed,
+    // up = released). The platform deduplicates the system's key
+    // auto-repeat: one down per physical press, one up per release — the
+    // game's own repeater (TetrisBackend) decides when a held key repeats.
+    void pushKey(TetrisBackend::Key k, bool down);
+
+#ifdef TETRIS_USE_LIBPURIST
+    // --- libpurist contents-handler overrides --------------------------------
+    // The libpurist handler chain (title / chooseMode / drawIntoSurface).
+
+    // The window title (purist::graphics::skia handler chain).
+    std::string title() override { return "Tetris"; }
+
+    // Negotiate the window size (TETRIS_WINDOW_SIZE override) and initialize
+    // the renderer — called BEFORE the window is created (the overlay is
+    // already set up at this point). The returned mode carries the size the
+    // WindowGTK4 backend creates the window with; returns nullptr only when
+    // the renderer fails to initialize.
+    std::shared_ptr<purist::graphics::Mode> chooseMode(
+        std::shared_ptr<pgs::SkiaOverlay> skiaOverlay,
+        const std::list<std::shared_ptr<purist::graphics::Mode>>& modes,
+        bool supportsCustom) override;
+
+    // One game iteration + one scene draw, inside the GTK4 backend's frame
+    // callback: advance the game (dt from the last frame), render the scene
+    // into `canvas`, hand the frame over. Stops the platform's event loop
+    // (platform->stop()) when the smoke test ends or the game quits.
+    void drawIntoSurface(std::shared_ptr<purist::graphics::Display> display,
+                         std::shared_ptr<pgs::SkiaOverlay> skiaOverlay,
+                         int pixelW, int pixelH, SkCanvas& canvas,
+                         bool refreshed) override;
+
+    // Hand the running platform to the frontend (called by main() after
+    // Platform::run is set up): drawIntoSurface needs it to stop the event
+    // loop when the game ends. nullptr until then.
+    void setPlatform(std::shared_ptr<purist::Platform> platform) {
+        m_platform = std::move(platform);
+    }
+
+    // Tear everything down (run the GPU shutdown while the libpurist stack
+    // is still alive). Called by main() right after Platform::run() returns,
+    // BEFORE the platform/handler objects are destroyed.
+    void shutdownNow();
+#else
 
     // --- threaded mode (macOS) ---------------------------------------------
     // Run the game loop on the calling thread.
@@ -53,7 +133,7 @@ public:
     // platform context handles for the renderer's platformInit).
     void run(const UiWindow* win);
 
-    // --- callback mode (Linux GTK GL area, Windows) ------------------------
+    // --- callback mode (Windows composition window) ---------------------------
     // Initialize the renderer on the calling (UI) thread. Must be called
     // before frame(); the renderer is then driven single-threaded from that
     // thread.
@@ -64,12 +144,7 @@ public:
     // Tear down on the UI thread (after the last frame()).
     void shutdownNow();
 
-    // --- thread-safe UI-side API --------------------------------------------
-    // A key state change from the UI layer (down = the key was pressed,
-    // up = released). The platform deduplicates the system's key
-    // auto-repeat: one down per physical press, one up per release — the
-    // game's own repeater (TetrisBackend) decides when a held key repeats.
-    void pushKey(TetrisBackend::Key k, bool down);
+    // --- macOS/Windows UI-side API --------------------------------------------
     // Update the target pixel size (non-blocking, threaded mode). If it
     // changed, the game thread is woken so it resizes the renderer + renders
     // the new size on its next iteration.
@@ -84,13 +159,25 @@ public:
     bool done() const;
     bool loopDone() const;
     void uiShutdownRequested();
+#endif  // !TETRIS_USE_LIBPURIST
 
 private:
-    // Shared by both modes: renderer init + env hooks (smoke test /
-    // screenshot frame). Returns false when the renderer cannot start.
+#ifndef TETRIS_USE_LIBPURIST
+    // Renderer init + env hooks (the libgamewindow modes' entry point; the
+    // libpurist mode does both from chooseMode()). Returns false when the
+    // renderer cannot start.
     bool start(const UiWindow* win);
-    // One game iteration (input, update, render, endFrame, hooks).
-    void doFrame(uint32_t pixelW, uint32_t pixelH, double dt);
+#endif
+    // The env hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT / TETRIS_KEYLOG /
+    // TETRIS_REPLAY), read once at startup — shared by start() and
+    // chooseMode().
+    void initEnvHooks();
+    // One game iteration (input, update, render, endFrame, hooks). `canvas`
+    // is the libpurist overlay's scene canvas (non-null under
+    // TETRIS_USE_LIBPURIST; the libgamewindow modes render through the
+    // platform renderer's own surface, canvas == nullptr).
+    void doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
+                 SkCanvas* canvas = nullptr);
 
     TetrisBackend m_backend;
     std::unique_ptr<Renderer> m_renderer;
@@ -127,7 +214,18 @@ private:
     // gravity update for that frame (freezes the game while the canvas resizes).
     std::atomic<bool> m_syncResize{false};
 
-    // Frame hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT), set in start().
+#ifdef TETRIS_USE_LIBPURIST
+    // The running libpurist Platform (owned by main()): drawIntoSurface stops
+    // its event loop when the game ends (smoke test finished / quit key).
+    // Weak — main() holds the only strong reference.
+    std::weak_ptr<purist::Platform> m_platform;
+    // Steady-clock timestamp (ns) of the previous frame — the frame dt source
+    // (libgamewindow parity: the first frame's dt is 0).
+    uint64_t m_lastFrameNs = 0;
+#endif
+
+    // Frame hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT), set in start() /
+    // initEnvHooks().
     int m_smokeFrames = 0;
     int m_shotFrame = 0;
     const char* m_shotPath = "tetris_shot.bmp";

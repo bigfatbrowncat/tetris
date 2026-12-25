@@ -112,13 +112,34 @@
 # The same list is the custom command's OUTPUT, which is what gives ninja
 # the rule (and the ordering) the link line's implicit inputs need.
 # Single-config generators pick the dir via CMAKE_BUILD_TYPE (everything
-# but debug maps to release). Multi-config generators (Visual Studio,
-# Ninja Multi-Config) configure both dirs and select per configuration at
-# generate time via generator expressions: the Debug app links the debug
-# Skia, every other configuration the release one — their CRTs differ
-# (/MTd vs /MT), so a mismatch fails the link with LNK2038.
+# but debug maps to release). Multi-config generators (Ninja Multi-Config;
+# the Visual Studio generator is warned about above — MSBuild has no
+# per-file dependency rules) configure both dirs and select per
+# configuration at generate time via generator expressions: the Debug app
+# links the debug Skia, every other configuration the release one — their
+# CRTs differ (/MTd vs /MT), so a mismatch fails the link with LNK2038.
 set(SKIA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world/skia")
 set(SKIA_WORLD_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third-party/skia-world")
+
+# The build stage's ordering relies on the generator's per-file dependency
+# rules: the Skia libs are link inputs whose producing rule is the custom
+# command's OUTPUT. Ninja (single- and multi-config) has them; Unix
+# Makefiles does not (the link fails with "No rule to make target ...");
+# the Visual Studio generator does not either — MSBuild orders only by
+# project references, so the plain .lib paths on the link line never pull
+# the skia-world build in, and the first link of an app target fails with
+# LNK1181 (e.g. angle_common.lib). Use Ninja; the warning below spells out
+# the escape hatches for the VS generator (build the skia-world-<config>
+# targets — or build.py build directly — before the app targets).
+if(CMAKE_GENERATOR MATCHES "Visual Studio")
+    message(WARNING
+        "The Visual Studio generator does not order the skia-world build "
+        "stage before the link (MSBuild has no per-file dependency rules): "
+        "the first build of an app target fails with LNK1181 for the Skia/"
+        "ANGLE libraries. Use the Ninja generator instead, or build the "
+        "skia-world-<config> targets (or build.py build) before the app "
+        "targets.")
+endif()
 
 # Resolve + validate SKIA_BACKEND (see the section header; the list below
 # must mirror build.py's BACKEND_HOSTS / DEFAULT_BACKENDS — the first entry
@@ -264,7 +285,8 @@ if(DEFINED SKIA_OUT_DIR)
     _gamewindow_wrap_skia_link_libs(SKIA_LIBS SKIA_LINK_LIBS)
 
 elseif(CMAKE_CONFIGURATION_TYPES)
-    # Multi-config generator (Visual Studio, Ninja Multi-Config, ...):
+    # Multi-config generator (Ninja Multi-Config, ...; the Visual Studio
+    # generator is warned about above — its links are unordered):
     # CMAKE_BUILD_TYPE is empty or irrelevant at configure time, so both
     # configurations are configured here and selected per configuration at
     # generate time via generator expressions (see the section header).
