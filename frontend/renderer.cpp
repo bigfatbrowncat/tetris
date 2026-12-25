@@ -465,9 +465,17 @@ void Renderer::shutdown() {
 #ifdef TETRIS_USE_LIBPURIST
     // The overlay (and with it the GrDirectContext + the Vulkan stack) is
     // owned by the libpurist contents-handler adapter, which outlives this
-    // call: drop this class's reference now, while everything is still
+    // call: drop this class's references now, while everything is still
     // alive. main() calls shutdown() right after the event loop returns,
-    // before the adapter is destroyed.
+    // before the adapter is destroyed. The CONTEXT reference matters most:
+    // ~GrDirectContext flushes and submits the outstanding GPU work on the
+    // platform device — if the last reference died only in ~Renderer (after
+    // the adapter had destroyed the overlay's VkDevice), that final submit
+    // would run on a dead device and crash (ANV segfault at exit). Dropping
+    // it here — and the overlay reference after it — keeps every context
+    // destruction inside the overlay's own shutdown, where the device is
+    // still alive.
+    m_gr.reset();
     m_overlay.reset();
 #else
     // Then the render surface (it holds backend views into the platform's
