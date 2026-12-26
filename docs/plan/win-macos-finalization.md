@@ -68,7 +68,7 @@ wait, and ANGLE init/shutdown verbatim).
 
 From the repo root in the VS developer prompt:
 
-    scripts\build_win32.bat
+    build_win32.bat
 
 (or the raw commands — the root CMakeLists hard-codes
 `PURIST_SKIA_BACKEND=angle-dx11` on WIN32, no flags needed):
