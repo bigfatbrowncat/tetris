@@ -17,25 +17,27 @@
 //  the ANGLE pbuffer, the CAMetalLayer drawable), the resize path, the frame
 //  handover, the present sync — differs per UI library:
 //
-//  Linux (libpurist, TETRIS_USE_LIBPURIST): the frontend IS the libpurist
-//  contents handler — the Vulkan Skia overlay owns the GrDirectContext and
-//  the offscreen scene image (exported as a dma-buf, blitted 1:1 by the
-//  GTK4 GL area), and hands this class the scene canvas per frame
-//  (renderScene). endFrame/syncPresent are no-ops (the Skia adapter flushes
-//  after drawIntoSurface returns); the screenshot reads the overlay's scene
-//  surface back through Skia.
+//  Linux/Windows (libpurist, TETRIS_USE_LIBPURIST): the frontend IS the
+//  libpurist contents handler — the Skia overlay owns the GrDirectContext
+//  and the scene surface and hands this class the scene canvas per frame
+//  (renderScene). On Linux the overlay is the Vulkan one (an offscreen scene
+//  image exported as a dma-buf, blitted 1:1 by the GTK4 GL area); on Windows
+//  the ANGLE-over-D3D11 one (a pbuffer over the WindowWin32 backend's scene
+//  texture, blitted to the composition swap chain). endFrame/syncPresent are
+//  no-ops (the Skia adapter flushes after drawIntoSurface returns); the
+//  screenshot reads the overlay's scene surface back through Skia.
 //
-//  macOS / Windows (libgamewindow): this class OWNS a platform renderer
+//  macOS (libgamewindow): this class OWNS a platform renderer
 //  (gamewindow::createRenderer()) and drives it — the frame flow is
 //  init -> resize -> prepare view -> scene build -> draw -> flush ->
 //  handover, with the platform hooks filling in the marked points:
 //
 //    libgamewindow/platform/cocoa/renderer.{h,mm}    gamewindow::platform::cocoa::Renderer
 //        Metal; Skia presents to the window (threaded mode).
-//    libgamewindow/platform/win32/renderer.{h,cpp}   gamewindow::platform::win32::Renderer
-//        GL (GLES) on ANGLE over the UI layer's D3D11 device; the scene
-//        renders into the UI layer's scene texture (DirectComposition
-//        presentation).
+//
+//  (libgamewindow's win32 renderer — GL on ANGLE over the UI layer's D3D11
+//  device — is no longer driven: the Windows build moved to libpurist's
+//  WindowWin32 + ANGLE overlay; it stays until libgamewindow is removed.)
 //
 //  The dependency is one-way: the game depends on the UI library, never the
 //  other way around.

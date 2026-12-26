@@ -818,9 +818,15 @@ void Renderer::requestScreenShot(const char* path) {
         return;
     }
     // The readback arrives with R and B swapped relative to the rendered
-    // frame on this platform: swapping them back here is what makes the
-    // saved BMP match what the window shows.
+    // frame on the Vulkan readback path (Linux): swapping them back here is
+    // what makes the saved BMP match what the window shows. The ANGLE-over-
+    // D3D11 path (Windows) reads the kRGBA_8888 scene surface back through
+    // glReadPixels — native RGBA order, no swap (libgamewindow's win32
+    // screenshot read the R8G8B8A8 scene texture back the same way: RGBA
+    // bytes, writeBmp(isBgra=false)).
+#ifndef _WIN32
     for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
+#endif
     // kBGRA_8888 and kN32 are both B,G,R,A bytes on little-endian.
     const bool bgra = info.colorType() == kBGRA_8888_SkColorType ||
                       info.colorType() == kN32_SkColorType;

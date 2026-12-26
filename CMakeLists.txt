@@ -27,14 +27,16 @@
 #      main.cpp      the executable — wires UI events into the frontend
 #      tests/        standalone backend tests (no UI/OS deps) -> test_das
 #
-#  The renderer is split the same way: libgamewindow provides the generic
-#  platform renderer interface (ui/renderer.h — gamewindow::Renderer: the
-#  per-OS GrDirectContext / render surface / frame handover, one
-#  implementation per platform in platform/<os>/renderer.*, plus the
-#  createRenderer() factory), and the game's frontend/renderer.{h,cpp}
-#  (tetris::frontend::Renderer) owns one of those and drives it — the scene
-#  construction and the draw flow. The dependency is one-way: tetrisfront
-#  depends on gamewindow, never the other way around.
+#  The renderer wiring is platform-specific: on Linux/Windows the UI library
+#  (libpurist) provides the Skia overlay (the GrDirectContext + the scene
+#  surface: Vulkan on Linux, ANGLE-over-D3D11 on Windows) and the display
+#  backend hands the scene canvas to the frontend per frame (the frontend IS
+#  the libpurist contents handler); on macOS libgamewindow provides the
+#  generic platform renderer interface (ui/renderer.h — gamewindow::Renderer:
+#  the per-OS GrDirectContext / render surface / frame handover, plus the
+#  createRenderer() factory) and the game's frontend/renderer.{h,cpp}
+#  (tetris::frontend::Renderer) owns one and drives it. The dependency is
+#  one-way: the game depends on the UI library, never the other way around.
 #
 #  Build:
 #    cmake -G Ninja -S . -B build
@@ -114,13 +116,25 @@ endif()
 #             through the three PURIST_* cache options below; the prebuilt
 #             Vulkan Skia libraries (third-party/skia-world/out/static-
 #             release) are reused — no SKIA_OUT_DIR, no Skia rebuild.
-#    macOS / Windows: libgamewindow (the C API + the per-OS renderer hooks)
-#             — unchanged until those platforms move to libpurist.
+#    Windows: libpurist — the WindowWin32 display backend (a never-flickering
+#             DComp/DXGI window) + the ANGLE-over-D3D11 Skia overlay (the
+#             scene renders into the backend's scene texture). Configured
+#             through the three PURIST_* cache options below; the angle-dx11
+#             Skia libraries are built by the skia-world stage on first build.
+#    macOS:   libgamewindow (the C API + the per-OS renderer hooks)
+#             — unchanged until the platform moves to libpurist.
 # ----------------------------------------------------------------------------
 if(UNIX AND NOT APPLE)
     set(PURIST_DISPLAY_PLATFORM "WindowGTK4" CACHE STRING "")
     set(PURIST_GRAPHICS_BACKEND "Vulkan" CACHE STRING "")
     set(PURIST_SKIA_BACKEND "vulkan" CACHE STRING "")
+    add_subdirectory(libpurist)
+    set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
+    set(TETRIS_USE_LIBPURIST ON)
+elseif(WIN32)
+    set(PURIST_DISPLAY_PLATFORM "WindowWin32" CACHE STRING "")
+    set(PURIST_GRAPHICS_BACKEND "D3D11" CACHE STRING "")
+    set(PURIST_SKIA_BACKEND "angle-dx11" CACHE STRING "")
     add_subdirectory(libpurist)
     set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
     set(TETRIS_USE_LIBPURIST ON)
@@ -139,10 +153,10 @@ target_include_directories(tetrisback PUBLIC
 
 # ----------------------------------------------------------------------------
 #  tetrisfront — the game's platform-agnostic Skia scene renderer + game loop.
-#  The renderer drives the platform UI library through the cross-platform
-#  Skia API: on Linux the libpurist Skia overlay (the scene canvas is handed
-#  to the frontend per frame), on macOS/Windows the libgamewindow platform
-#  renderer (gamewindow::Renderer, ui/renderer.h).
+#  The renderer drives the UI library through the cross-platform Skia API: on
+#  Linux/Windows the libpurist Skia overlay (the scene canvas is handed to the
+#  frontend per frame), on macOS the libgamewindow platform renderer
+#  (gamewindow::Renderer, ui/renderer.h).
 # ----------------------------------------------------------------------------
 add_library(tetrisfront STATIC
     frontend/renderer.cpp

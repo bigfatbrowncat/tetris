@@ -9,21 +9,25 @@
 //  (GDK keysyms -> backend keys) and tears everything down after the event
 //  loop returns.
 //
-//  macOS / Windows (libgamewindow): everything OS-specific lives in the
-//  libgamewindow UI library (libgamewindow/platform/cocoa/,
-//  libgamewindow/platform/win32/): window creation, event pumping, key
-//  mapping, and the platform renderer (the concrete
-//  gamewindow::platform::<os>::Renderer behind the generic
-//  gamewindow::Renderer interface, ui/renderer.h — which the game's
-//  tetris::frontend::Renderer owns and drives).
+//  Windows (libpurist): the window + event pump is libpurist's WindowWin32
+//  display backend (a never-flickering DComp/DXGI window; the game runs
+//  inside the backend's frame callback through the frontend's
+//  drawIntoSurface(), like the GTK4 path), the frame is an ANGLE-over-D3D11
+//  scene texture blitted to the composition swap chain (libpurist's
+//  graphics_skia). This file wires the keyboard (Win32 VK codes -> backend
+//  keys, through libpurist's KeyboardHandler exactly like the GTK4 path
+//  does with GDK keysyms) and tears everything down after the event loop
+//  returns.
 //
-//  Two libgamewindow frontend modes:
-//    - Threaded (macOS): a dedicated game thread owns the renderer
-//      (init/frame/shutdown); the UI thread pumps events and must never
-//      render. The renderer presents to the window directly (Metal).
-//    - Callback (Windows composition window): the game runs on the UI thread,
-//      driven from the composition window's frame callback (paced by the
-//      vsync present; GL on ANGLE over the UI's D3D11 device).
+//  macOS (libgamewindow): everything OS-specific lives in the libgamewindow
+//  UI library (libgamewindow/platform/cocoa/): window creation, event
+//  pumping, key mapping, and the platform renderer (the concrete
+//  gamewindow::platform::Renderer behind the generic
+//  gamewindow::Renderer interface, ui/renderer.h — which the game's
+//  tetris::frontend::Renderer owns and drives). The renderer presents to the
+//  window directly (Metal); the frontend runs in libgamewindow's threaded
+//  mode: a dedicated game thread owns the renderer (init/frame/shutdown),
+//  the UI thread pumps events and must never render.
 //
 //  Game logic is the backend (libtetrisback); the Skia game loop and the
 //  common renderer are the frontend (libtetrisfront).
@@ -65,13 +69,15 @@ namespace pg  = purist::graphics;
 namespace pi  = purist::input;
 namespace pgs = purist::graphics::skia;
 
-// Keyboard: the WindowGTK4 backend forwards the window's GDK key events to
-// the KeyboardHandler (layoutCode = xkb keysym; the backend deduplicates the
-// system's key auto-repeat — repeat == true on the re-fires of a held key —
-// and flushes the held keys when the window loses focus). Map the keysyms to
-// backend keys and push them into the frontend (port of libgamewindow's
-// gtk/mapKey: the literal values are the xkb keysym codes, no GTK includes
-// needed here).
+// Keyboard: the display backend forwards the window's key events to the
+// KeyboardHandler. The WindowGTK4 backend delivers layoutCode = the xkb
+// keysym; the WindowWin32 backend delivers layoutCode = the Win32 VK code
+// (rawCode = the hardware scan code). Both backends deduplicate the system's
+// key auto-repeat (repeat == true on the re-fires of a held key) and flush
+// the held keys when the window loses focus. Map the codes to backend keys
+// and push them into the frontend (port of libgamewindow's gtk/mapKey +
+// win32/mapKey: the literal values are the xkb keysym codes and the VK codes,
+// no GTK/D3D includes needed here).
 class TetrisKeyboard : public pi::KeyboardHandler {
 public:
     explicit TetrisKeyboard(std::shared_ptr<TetrisFrontend> frontend)
@@ -91,8 +97,9 @@ public:
     }
 
 private:
-    static TetrisBackend::Key mapKey(pi::LayoutCode keysym) {
-        switch (keysym) {
+    static TetrisBackend::Key mapKey(pi::LayoutCode layoutCode) {
+        switch (layoutCode) {
+            // --- WindowGTK4 (xkb keysyms) ---
             case 0xff51: case 0x61: return TetrisBackend::Key::Left;   // Left, a
             case 0xff53: case 0x64: return TetrisBackend::Key::Right;  // Right, d
             case 0xff54: case 0x73: return TetrisBackend::Key::Down;   // Down, s
@@ -103,6 +110,18 @@ private:
             case 0x70: return TetrisBackend::Key::Pause;               // p
             case 0x72: return TetrisBackend::Key::Restart;             // r
             case 0x71: case 0xff1b: return TetrisBackend::Key::Quit;   // q, Escape
+            // --- WindowWin32 (VK codes; the letter codes are the uppercase
+            // VK codes, so they never collide with the xkb lowercase ones
+            // above — and 0x20 (space) is shared, HardDrop on both) ---
+            case 0x25: case 0x41: return TetrisBackend::Key::Left;     // VK_LEFT, A
+            case 0x27: case 0x44: return TetrisBackend::Key::Right;    // VK_RIGHT, D
+            case 0x28: case 0x53: return TetrisBackend::Key::Down;     // VK_DOWN, S
+            case 0x26: case 0x57: case 0x58:
+                return TetrisBackend::Key::RotateCW;                   // VK_UP, W, X
+            case 0x5a: return TetrisBackend::Key::RotateCCW;           // Z
+            case 0x50: return TetrisBackend::Key::Pause;               // P
+            case 0x52: return TetrisBackend::Key::Restart;             // R
+            case 0x51: case 0x1b: return TetrisBackend::Key::Quit;     // Q, VK_ESCAPE
             default:   return TetrisBackend::Key::None;
         }
     }
@@ -139,7 +158,7 @@ int main() {
     }
 }
 
-#else  // macOS / Windows — libgamewindow
+#else  // macOS — libgamewindow
 
 #include "tetris_frontend.h"
 #include "ui/window.h"

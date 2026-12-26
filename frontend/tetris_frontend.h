@@ -3,13 +3,14 @@
 //  ---------------------------------------------------------------------------
 //  Owns the game loop: drives a TetrisBackend and a Renderer. Three modes:
 //
-//  libpurist (Linux, TETRIS_USE_LIBPURIST): the frontend IS the libpurist
-//  contents handler (SkiaDisplayContentsHandler) — chooseMode() negotiates
-//  the window size and initializes the renderer before the window is
-//  created, drawIntoSurface() runs one game iteration per frame inside the
-//  WindowGTK4 backend's render callback (the Vulkan Skia overlay owns the
-//  scene surface; the frontend draws into the canvas it is handed). The
-//  platform's event loop is stopped when the smoke test ends or the game
+//  libpurist (Linux/Windows, TETRIS_USE_LIBPURIST): the frontend IS the
+//  libpurist contents handler (SkiaDisplayContentsHandler) — chooseMode()
+//  negotiates the window size and initializes the renderer before the window
+//  is created, drawIntoSurface() runs one game iteration per frame inside the
+//  display backend's frame callback (WindowGTK4 on Linux, WindowWin32 on
+//  Windows; the Skia overlay — Vulkan on Linux, ANGLE-over-D3D11 on Windows —
+//  owns the scene surface; the frontend draws into the canvas it is handed).
+//  The platform's event loop is stopped when the smoke test ends or the game
 //  quits; shutdownNow() tears everything down after the loop returns.
 //
 //  Threaded (macOS): run() runs the loop on a dedicated (API) thread; the UI
@@ -17,15 +18,17 @@
 //  renderer draws inline on the game thread (there is no separate render
 //  thread to coordinate with).
 //
-//  Callback (Windows composition window): the game runs on the UI thread,
-//  driven from the composition window's frame callback (paced by the vsync
-//  present). init() prepares the renderer single-threaded on the UI thread,
-//  frame() runs one update+render iteration inside the callback, and
-//  shutdownNow() tears everything down. The modes communicate through
-//  atomics and a small mutex-guarded key queue.
+//  Callback (libgamewindow's Windows composition window): the game runs on
+//  the UI thread, driven from the composition window's frame callback (paced
+//  by the vsync present). init() prepares the renderer single-threaded on the
+//  UI thread, frame() runs one update+render iteration inside the callback,
+//  and shutdownNow() tears everything down. The modes communicate through
+//  atomics and a small mutex-guarded key queue. (Legacy: Windows builds now
+//  go through the libpurist mode above — this mode only remains for the
+//  libgamewindow build, where nothing drives it.)
 //
-//  The macOS/Windows modes drive the libgamewindow UI library
-//  (platform/<os>/renderer.*, the concrete gamewindow::platform::<os>::
+//  The macOS mode drives the libgamewindow UI library
+//  (platform/cocoa/renderer.*, the concrete gamewindow::platform::cocoa::
 //  Renderer behind the generic gamewindow::Renderer interface that the
 //  game's Renderer (frontend/renderer.h) owns); the libpurist mode is
 //  documented in frontend/renderer.h.
