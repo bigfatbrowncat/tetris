@@ -10,9 +10,9 @@ Status snapshot at the time of writing:
 | Platform | State |
 |---|---|
 | Linux | **Done & verified** — WindowGTK4 + Vulkan Skia overlay, full e2e suite green (smoke, statistical parity, resize, quit, keylog/replay). |
-| Windows | **Code complete, unverified on hardware** — WindowWin32 + SkiaANGLEOverlay ported (DComp never-flicker design, `docs/design/win32-dcomp-never-flicker.md`); syntax + link clean on this machine; needs your on-machine build/test round (Part 1). |
-| macOS | **Not started** — libpurist's `MetalDisplayBackend`/`EventLoopMacOS` are stubs that throw; the root CMakeLists still links libgamewindow on APPLE and `main.cpp` still uses the libgamewindow threaded path. Port work first (Part 2), then your on-machine round (Part 3). |
-| Cleanup | Blocked until Windows + macOS verify — erasing libgamewindow + removing the TEMP-TEST `TETRIS_RESIZE_TEST` hooks is the final step (Part 4). |
+| Windows | **Done & verified** — WindowWin32 + SkiaANGLEOverlay (DComp never-flicker design, `docs/design/win32-dcomp-never-flicker.md`); the on-machine build/test round (Part 1) passed. |
+| macOS | **Done & verified** — WindowCocoa + SkiaMetalOverlay threaded mode; the on-machine round (Part 3) passed, committed as tetris `a01f98e` / libpurist `9a60329` ("Fixed macOS build"). |
+| Cleanup | **Done (code)** — libgamewindow erased, the TEMP-TEST `TETRIS_RESIZE_TEST` hooks removed, stale comments swept; Linux rebuild + the structural check scripts green. The final e2e re-run awaits an **unlocked** GNOME session (a locked session starves the GTK4 frame callback — environmental, not a regression; Part 4). |
 
 ---
 
@@ -386,29 +386,51 @@ Same matrix shape as Windows (1.2), with macOS-specific criteria and tools.
 
 ## Part 4 — Finalization: erase libgamewindow (after both platforms verify)
 
-Only once Windows (Part 1) **and** macOS (Parts 2–3) pass on your machines:
+**Status: DONE (code + rebuild + structural checks); the e2e re-run awaits an
+unlocked GNOME session.** Windows (Part 1) and macOS (Parts 2–3) both passed
+on the user's machines before this part ran.
 
-1. Remove the `add_subdirectory(libgamewindow)` fallback and the APPLE
+1. ✅ Remove the `add_subdirectory(libgamewindow)` fallback and the APPLE
    libgamewindow branch from the root `CMakeLists.txt`; delete the
    `libgamewindow/` directory; drop `gamewindow` from every target's link
    set and from the dead legacy blocks kept through Part 2 (built by no
    platform, all still compile-guarded): `main.cpp`'s libgamewindow `#else`
    main, `frontend/renderer.{h,cpp}`'s `gamewindow::createRenderer` path,
-   `frontend/tetris_frontend.{h,cpp}`'s libgamewindow mode blocks.
-2. Delete the **TEMP-TEST `TETRIS_RESIZE_TEST` hooks** and their comments
-   from `libpurist/libpurist_graphics/src/purist/graphics/linux/GTK4DisplayBackend.cpp`
-   and `.../win32/WindowWin32.cpp` (and the new cocoa backend) — they were
-   scaffolding for this transfer.
-3. Sweep stale comments referencing libgamewindow (`main.cpp` header,
-   `frontend/renderer.{h,cpp}`, root CMakeLists banner, design docs get a
-   "historical" note).
-4. Final Linux regression (the only platform verifiable here): full rebuild +
-   the e2e suite (smoke exit 0, statistical parity, resize hook, quit key +
-   title, keylog/replay round-trip) — noting the e2e needs an **unlocked**
-   GNOME session (a locked session starves the GTK4 frame callback; that is
-   environmental, not a regression).
-5. You commit + push everything (libpurist first, then tetris, gitlink in
-   sync).
+   `frontend/tetris_frontend.{h,cpp}`'s libgamewindow mode blocks. Also:
+   `TETRIS_USE_LIBPURIST` became fully dead once the legacy blocks were gone
+   (every remaining reference was legacy-guarded), so it was removed from the
+   root CMakeLists entirely (the three `set(... ON)`, the guard and the
+   `target_compile_definitions`); the root `else()` fallback is now a
+   `message(FATAL_ERROR ...)`.
+2. ✅ Delete the **TEMP-TEST `TETRIS_RESIZE_TEST` hooks** and their comments
+   from `libpurist/libpurist_graphics/src/purist/graphics/linux/GTK4DisplayBackend.cpp`,
+   `.../win32/WindowWin32.cpp` and `.../macos/WindowCocoa.{h,mm}` — they were
+   scaffolding for this transfer (resize parity was verified by hand on
+   Windows + macOS before the removal). `TETRIS_FS_TEST` and
+   `TETRIS_WINDOW_SIZE` stay.
+3. ✅ Sweep stale comments referencing libgamewindow (`main.cpp` header,
+   `frontend/renderer.{h,cpp}`, `frontend/tetris_frontend.{h,cpp}`, root
+   CMakeLists banner); the design docs got a "historical" note
+   (`docs/design/win32-dcomp-never-flicker.md`). libpurist's port-provenance
+   comments ("a port of libgamewindow's ...") are kept as historical notes.
+4. ⚠️ Final Linux regression (the only platform verifiable here): full
+   rebuild ✅ (Ninja, `cmake-build-release`); `scripts/apple_sim_check.py`,
+   `scripts/apple_sim_check2.py` and `scripts/mm_struct_check.py` all pass ✅
+   (mm_struct_check's message-surface diff skips gracefully — the
+   libgamewindow originals are gone). The e2e suite (smoke exit 0,
+   statistical parity, quit key + title, keylog/replay round-trip) needs an
+   **unlocked** GNOME session — confirmed still locked: the binary inits
+   fully (Vulkan/Skia/textures/hooks) and never crashes, but even
+   `TETRIS_SMOKE_TEST=1` starves (a locked session issues no compositor
+   draws → no GL-area render callbacks), exit 124; environmental, not a
+   regression. The old e2e "resize hook" step (`TETRIS_RESIZE_TEST=1`) is
+   retired with the hook itself.
+5. ⏳ You commit + push everything (libpurist first, then tetris, gitlink in
+   sync). Orphan cleanup left by the `libgamewindow/` deletion (both present
+   on this machine):
+   `git config --remove-section submodule.libgamewindow/third-party/skia-world`
+   and `rm -rf .git/modules/libgamewindow` (the submodule's own checkout was
+   clean — same commit + remote as libpurist's skia-world).
 
 ---
 
