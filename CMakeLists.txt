@@ -232,6 +232,19 @@ add_custom_command(
 add_custom_target(tetris_res DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/res-copied.stamp)
 add_dependencies(tetris tetris_res)
 
+# Unix Makefiles compatibility (see the generator note at the top of this
+# file): the Skia static libraries are custom-command outputs whose producing
+# rule lives in the skia-world target's makefile. The tetris link line lists
+# them as inputs, but — unlike Ninja's per-file dependency rules — Makefiles
+# only builds them if a target actually depends on skia-world; a bare link
+# input never pulls the build in, so the first link fails with
+# "No rule to make target .../lib<skia>.a". Wire that target dependency so a
+# plain `make tetris` compiles Skia before linking. Guarded: a prebuilt
+# SKIA_OUT_DIR configuration has no skia-world target to depend on.
+if(TARGET skia-world)
+    add_dependencies(tetris skia-world)
+endif()
+
 # Windows: ANGLE is linked statically into the Skia libs in SKIA_OUT_DIR
 # (the patched skia-world build bundles it into libskia.lib) — no DLLs to
 # copy next to the executable.
