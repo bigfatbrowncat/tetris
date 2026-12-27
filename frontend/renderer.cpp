@@ -10,11 +10,17 @@
 //       the frontend hands this class the scene canvas per frame
 //       (renderScene) — endFrame/syncPresent are no-ops, the screenshot
 //       reads the overlay's scene surface back (writeBmp below).
-//   macOS  (libgamewindow/platform/cocoa/renderer.mm):  Metal
-//   Windows(libgamewindow/platform/win32/renderer.cpp): GL (GLES) on ANGLE
-//       over the UI's D3D11
-// The gamewindow platforms own a gamewindow::Renderer (gamewindow::
-// createRenderer()) and drive it through render().
+//   Windows (libpurist): the ANGLE-over-D3D11 overlay owns the context +
+//       the pbuffer scene texture (blitted to the composition swap chain);
+//       the frontend hands this class the scene canvas per frame
+//       (renderScene) — endFrame/syncPresent are no-ops.
+//   macOS   (libpurist, SkiaMetalOverlay): this class drives the Metal
+//       overlay directly (render: resize -> prepareView -> the drawable's
+//       surface; endFrame: flush + presentFrame; the screenshot: the
+//       overlay's blit readback + writeBmp below).
+//   (legacy, !TETRIS_USE_LIBPURIST: the libgamewindow platform renderer —
+//       this class owns a gamewindow::Renderer and drives it through
+//       render(); no platform builds it anymore.)
 #include "renderer.h"
 
 #include "font.h"
@@ -38,6 +44,11 @@
 #ifdef TETRIS_USE_LIBPURIST
 #include <purist/graphics/skia/SkiaOverlay.h>
 #include <utility>  // std::swap (the screenshot readback)
+#ifdef __APPLE__
+// The Metal overlay (the frontend's Renderer drives it directly on macOS:
+// the frame flow, the synchronous-resize handshake, the screenshot readback).
+#include <purist/graphics/skia/SkiaMetalOverlay.h>
+#endif
 #endif
 
 #include <algorithm>
@@ -395,11 +406,25 @@ bool Renderer::init(const UiWindow* win) {
 }
 #else
 bool Renderer::init(std::shared_ptr<purist::graphics::skia::SkiaOverlay> overlay) {
-    // The overlay (owned by the contents-handler adapter) owns the Vulkan
+    // The overlay (owned by the contents-handler adapter) owns the GPU
     // stack + the GrDirectContext; keep a reference (the scene surface is
     // the screenshot source) and build the textures on its context.
     m_overlay = std::move(overlay);
     if (!m_overlay) return false;
+#ifdef __APPLE__
+    // macOS: the Metal stack (the command queue + the GrDirectContext over
+    // the adopted CAMetalLayer's device) is built HERE, on the game thread —
+    // the WindowCocoa backend installed the layer on the MAIN thread before
+    // the window was shown and adopted the overlay's handles through
+    // setNativeGraphicsContext (the overlay only picks the layer up here, it
+    // never creates or installs it). init() returns false (never throws)
+    // when the adopted handles are missing or the stack fails to build.
+    purist::graphics::skia::SkiaMetalOverlay* mo = m_overlay->asMetalOverlay();
+    if (!mo || !mo->init()) {
+        fprintf(stderr, "[tetris] metal overlay init failed\n");
+        return false;
+    }
+#endif
     m_gr = m_overlay->getSkiaContext();
     if (!m_gr) return false;
     return initTextures();
@@ -463,7 +488,7 @@ void Renderer::shutdown() {
     m_glowBoxImgNext = nullptr;
     m_sparkleImgs.clear();
 #ifdef TETRIS_USE_LIBPURIST
-    // The overlay (and with it the GrDirectContext + the Vulkan stack) is
+    // The overlay (and with it the GrDirectContext + the GPU stack) is
     // owned by the libpurist contents-handler adapter, which outlives this
     // call: drop this class's references now, while everything is still
     // alive. main() calls shutdown() right after the event loop returns,
@@ -475,6 +500,17 @@ void Renderer::shutdown() {
     // it here — and the overlay reference after it — keeps every context
     // destruction inside the overlay's own shutdown, where the device is
     // still alive.
+#ifdef __APPLE__
+    // macOS: the overlay's shutdown FIRST — it releases the render surface
+    // and its GrDirectContext reference (the surface holds backend views
+    // into the context's resources; the context's destructor flushes the
+    // outstanding GPU work while the device is still alive) and releases the
+    // adopted device/view retains (the WindowCocoa contract: this runs on
+    // the game thread, BEFORE main() destroys the display backend). Our own
+    // context reference drops below — its flush runs while the device is
+    // still alive.
+    if (m_overlay) m_overlay->asMetalOverlay()->shutdown();
+#endif
     m_gr.reset();
     m_overlay.reset();
 #else
@@ -503,6 +539,38 @@ bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph
     SkSurface* surface = m_plat->surface();
     if (!surface) return false;
     return renderScene(s, pw, ph, surface->getCanvas());
+}
+#elif defined(__APPLE__)
+bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph) {
+    if (!ok || pw == 0 || ph == 0) return false;
+    // The Metal overlay drives the frame through the same fixed order the
+    // legacy render() above drives the platform renderer: resize (the
+    // overlay tracks the size itself — contentsScale + drawableSize in
+    // device pixels) -> prepareView (the freeze gate + the next drawable
+    // wrapped as the render surface) -> the scene into the drawable's
+    // canvas. When no drawable is available (the freeze gate drops the
+    // free-running frame during a full-screen transition, or the triple-
+    // buffered pool is starved) the surface stays null: the frame is skipped
+    // — the last presented frame stays on screen.
+    purist::graphics::skia::SkiaMetalOverlay* o =
+        m_overlay ? m_overlay->asMetalOverlay() : nullptr;
+    if (!o) return false;
+    o->resize(pw, ph);
+    o->prepareView();
+    const sk_sp<SkSurface> surface = o->getSkiaSurface();
+    if (!surface) return false;
+    return renderScene(s, pw, ph, surface->getCanvas());
+}
+
+// The synchronous-resize handshake (the header's macOS branch): forwarded to
+// the Metal overlay, which owns it (the frame's present moves to the UI
+// thread — uiPresentFrame — so it commits inside the resize CATransaction).
+void Renderer::setSyncResize(bool sync) {
+    if (m_overlay) m_overlay->asMetalOverlay()->setSyncResize(sync);
+}
+
+void Renderer::uiPresentFrame() {
+    if (m_overlay) m_overlay->asMetalOverlay()->uiPresentFrame();
 }
 #endif
 
@@ -789,6 +857,7 @@ static void writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch,
     fprintf(stderr, "[tetris] saved screenshot %ux%u -> %s\n", w, h, path);
 }
 
+#ifndef __APPLE__
 void Renderer::endFrame() {
     // No-op: the libpurist Skia adapter flushAndSubmits the context right
     // after drawIntoSurface returns (DisplayContentsSkia.cpp), and the
@@ -833,6 +902,55 @@ void Renderer::requestScreenShot(const char* path) {
     writeBmp(path, (uint32_t)info.width(), (uint32_t)info.height(),
              (uint32_t)info.width() * 4, px.data(), /*yflip=*/false, /*isBgra=*/bgra);
 }
+#else  // __APPLE__ — the Metal overlay drives the frame flow
+void Renderer::endFrame() {
+    if (!ok) return;
+    // flushAndSubmit, not flush: in this Skia (Ganesh, post-GrDrawingManager
+    // split) flush() only RECORDS the ops into the current backend command
+    // buffer; a separate submit() is required to send the work to the GPU
+    // queue (GrDirectContext.h) — with flush() alone the draws would sit in
+    // the command buffer until the next frame's submit.
+    if (GrDirectContext* gr = m_gr.get()) gr->flushAndSubmit();
+    // Hand the rendered drawable to the presentation path: on a synchronous
+    // resize frame it is stashed for the UI thread's uiPresentFrame (the
+    // present commits inside the resize CATransaction — the new-size content
+    // and the window's new bounds in the same refresh); otherwise a command
+    // buffer presents it after Skia's draws on the serial queue.
+    if (m_overlay) m_overlay->asMetalOverlay()->presentFrame();
+}
+
+void Renderer::syncPresent() {
+    if (!ok) return;
+    // The synchronous-resize handshake: on a sync frame wait for the UI
+    // thread's present to be committed; otherwise commit an empty command
+    // buffer and wait for IT (on the serial queue it finishes after
+    // everything committed before it — the Metal 4 queue class has no
+    // waitUntilCompleted: of its own).
+    if (m_overlay) m_overlay->asMetalOverlay()->syncPresent();
+}
+
+void Renderer::requestScreenShot(const char* path) {
+    if (!ok) return;
+    purist::graphics::skia::SkiaMetalOverlay* o =
+        m_overlay ? m_overlay->asMetalOverlay() : nullptr;
+    if (!o) return;
+    // The caller (doFrame) runs this hook right after endFrame(): the frame's
+    // draws are submitted + presented already, and the blit below is
+    // enqueued on the serial queue AFTER both — it reads the frame that is
+    // on screen.
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> px;
+    // The blit readback (deliberately OUTSIDE Skia's readPixels — a
+    // readPixels failure on a drawable render target abandons the whole
+    // GrDirectContext): the kept drawable's MTLPixelFormatBGRA8Unorm pixels,
+    // B G R A order, top-left origin (the surface is wrapped kTopLeft).
+    if (!o->readFramePixels(&w, &h, &px)) {
+        fprintf(stderr, "[tetris] screenshot: readFramePixels failed\n");
+        return;
+    }
+    writeBmp(path, w, h, w * 4, px.data(), /*yflip=*/false, /*isBgra=*/true);
+}
+#endif  // __APPLE__
 #else
 void Renderer::endFrame() {
     if (!ok) return;

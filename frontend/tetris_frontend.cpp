@@ -1,10 +1,13 @@
 // TetrisFrontend implementation: game loop over TetrisBackend + Renderer.
-// Linux (TETRIS_USE_LIBPURIST): the frontend IS the libpurist contents
-// handler — chooseMode() inits the renderer, drawIntoSurface() runs one game
-// iteration per frame inside the GTK4 backend's render callback (the scene
-// canvas comes from the Vulkan Skia overlay). macOS/Windows: the Renderer
-// drives the libgamewindow platform renderer (gamewindow::createRenderer,
-// see frontend/renderer.h).
+// Linux/Windows (TETRIS_USE_LIBPURIST): the frontend IS the libpurist
+// contents handler — chooseMode() inits the renderer, drawIntoSurface()
+// runs one game iteration per frame inside the display backend's frame
+// callback (the scene canvas comes from the Skia overlay). macOS
+// (TETRIS_USE_LIBPURIST + __APPLE__): threaded mode — run(overlay) drives
+// the loop on the game thread; the Renderer drives the libpurist Metal
+// overlay (see frontend/renderer.h). Legacy (!TETRIS_USE_LIBPURIST): the
+// Renderer drives the libgamewindow platform renderer
+// (gamewindow::createRenderer, see frontend/renderer.h).
 #include "tetris_frontend.h"
 
 #include "renderer.h"
@@ -25,7 +28,11 @@ void TetrisFrontend::pushKey(TetrisBackend::Key k, bool down) {
     m_keys.push_back({k, down});
 }
 
-#ifndef TETRIS_USE_LIBPURIST
+#if !defined(TETRIS_USE_LIBPURIST) || defined(__APPLE__)
+// The UI-side API (the threaded mode: macOS libpurist + the legacy modes —
+// see the header). The macOS libpurist mode uses it from the WindowCocoa
+// backend's onFrameSync hook (the synchronous-resize repaint); Linux/Windows
+// pull the size from the display backend per frame and never call these.
 void TetrisFrontend::setWindowSize(uint32_t w, uint32_t h) {
     const uint32_t oldW = m_pxW.load();
     const uint32_t oldH = m_pxH.load();
@@ -94,7 +101,7 @@ void TetrisFrontend::uiShutdownRequested() {
     }
     m_shutdownCv.notify_one();
 }
-#endif  // !TETRIS_USE_LIBPURIST
+#endif  // !TETRIS_USE_LIBPURIST || __APPLE__
 
 // The env hooks, read once at startup (shared by start() and chooseMode()):
 //   TETRIS_SMOKE_TEST      — run exactly N frames, then stop
@@ -234,6 +241,80 @@ void TetrisFrontend::drawIntoSurface(
         if (auto p = m_platform.lock()) p->stop();
     }
 }
+
+#ifdef __APPLE__
+// --- macOS threaded mode (libpurist) ----------------------------------------
+
+void TetrisFrontend::run(std::shared_ptr<pgs::SkiaOverlay> overlay) {
+    // Initialize the renderer on the Metal overlay: the game thread builds
+    // the Metal stack (the command queue + the GrDirectContext over the
+    // adopted CAMetalLayer's device — the WindowCocoa backend installed the
+    // layer on the main thread before the window was shown and adopted the
+    // overlay's handles through setNativeGraphicsContext) + the env hooks.
+    if (!m_renderer->init(std::move(overlay))) {
+        m_loopDone.store(true);
+        m_done.store(true);
+        return;
+    }
+    m_initDone = true;
+    initEnvHooks();
+
+    using clock = std::chrono::steady_clock;
+    auto now = clock::now();
+
+    // Stops on requestStop() (window close / quit key) or the backend's
+    // Quit key / the smoke test.
+    while (!m_stop.load() && !m_backend.quitRequested()) {
+        auto t = clock::now();
+        const double dt = std::chrono::duration<double>(t - now).count();
+        now = t;
+
+        doFrame(m_pxW.load(), m_pxH.load(), dt);
+
+        // Pace the loop to ~60 fps, but wake immediately on a resize so the
+        // canvas keeps up with the window (see m_resizePending / m_frameCv).
+        {
+            std::unique_lock<std::mutex> lock(m_frameMutex);
+            m_frameCv.wait_for(lock, std::chrono::milliseconds(16),
+                               [this] { return m_resizePending.load(); });
+            m_resizePending.store(false);
+        }
+    }
+
+    // The game ended (quit key / smoke test): stop the platform's event loop
+    // so Platform::run() returns (main() then signals the UI shutdown and
+    // joins this thread). setPlatform() ran before this thread started
+    // (main()), so the weak_ptr resolves — on the window-close path the loop
+    // is already gone and stop() is a no-op.
+    if (auto p = m_platform.lock()) p->stop();
+
+    m_backend.saveHighScore();
+    m_loopDone.store(true);
+    // Wake any UI thread parked in repaintSynchronous() (a resize racing the
+    // shutdown); its predicate now sees m_loopDone.
+    m_repaintCv.notify_all();
+    {
+        std::unique_lock<std::mutex> lock(m_shutdownMutex);
+        m_shutdownCv.wait(lock, [this] { return m_uiShutdown; });
+    }
+    // The renderer teardown releases the GPU resources (the Metal overlay's
+    // shutdown releases the adopted device/view retains — the WindowCocoa
+    // contract: this runs on the game thread, BEFORE main() destroys the
+    // display backend) and drains the outstanding GPU work; after this
+    // returns nothing of the renderer is left running.
+    m_renderer->shutdown();
+    m_done.store(true);
+}
+
+void TetrisFrontend::onFrameSync(uint32_t w, uint32_t h) {
+    // The WindowCocoa backend's frame-sync trigger (windowDidResize + every
+    // pump tick): the synchronous-resize repaint (repaintSynchronous
+    // early-returns when the size already matches the last presented frame;
+    // the frame's present runs on THIS thread inside the resize
+    // CATransaction — uiPresentFrame).
+    repaintSynchronous(w, h);
+}
+#endif  // __APPLE__
 #endif  // TETRIS_USE_LIBPURIST
 
 void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
@@ -291,12 +372,16 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
     }
     m_prev = s;
     m_havePrev = true;
-#ifdef TETRIS_USE_LIBPURIST
-    // The libpurist mode draws into the overlay's scene canvas (handed in by
-    // the GTK4 backend's frame callback); the overlay re-creates it on
-    // resize, so there is nothing to resize here.
+#if defined(TETRIS_USE_LIBPURIST) && !defined(__APPLE__)
+    // The libpurist mode (Linux/Windows) draws into the overlay's scene
+    // canvas (handed in by the display backend's frame callback); the
+    // overlay re-creates it on resize, so there is nothing to resize here.
     m_renderer->renderScene(s, pixelW, pixelH, canvas);
 #else
+    // macOS (libpurist, threaded): render() drives the Metal overlay's
+    // per-frame drawable (resize -> prepareView -> the drawable's surface;
+    // canvas == nullptr). Legacy (libgamewindow): render() drives the
+    // platform renderer's surface.
     m_renderer->render(s, pixelW, pixelH);
 #endif
     m_renderer->endFrame();

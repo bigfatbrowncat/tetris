@@ -27,16 +27,15 @@
 #      main.cpp      the executable — wires UI events into the frontend
 #      tests/        standalone backend tests (no UI/OS deps) -> test_das
 #
-#  The renderer wiring is platform-specific: on Linux/Windows the UI library
-#  (libpurist) provides the Skia overlay (the GrDirectContext + the scene
-#  surface: Vulkan on Linux, ANGLE-over-D3D11 on Windows) and the display
-#  backend hands the scene canvas to the frontend per frame (the frontend IS
-#  the libpurist contents handler); on macOS libgamewindow provides the
-#  generic platform renderer interface (ui/renderer.h — gamewindow::Renderer:
-#  the per-OS GrDirectContext / render surface / frame handover, plus the
-#  createRenderer() factory) and the game's frontend/renderer.{h,cpp}
-#  (tetris::frontend::Renderer) owns one and drives it. The dependency is
-#  one-way: the game depends on the UI library, never the other way around.
+#  The renderer wiring is platform-specific: the UI library (libpurist)
+#  provides the Skia overlay (the GrDirectContext + the scene surface:
+#  Vulkan on Linux, ANGLE-over-D3D11 on Windows, Metal on macOS). On
+#  Linux/Windows the display backend hands the scene canvas to the frontend
+#  per frame (the frontend IS the libpurist contents handler); on macOS the
+#  frontend drives the Metal overlay directly — threaded mode: the game
+#  thread owns the renderer and presents the per-frame drawables. The
+#  dependency is one-way: the game depends on the UI library, never the
+#  other way around.
 #
 #  Build:
 #    cmake -G Ninja -S . -B build
@@ -50,9 +49,9 @@
 #    Visual Studio generator — MSBuild orders only by project references, so
 #    the plain .lib paths on the link line never pull in the skia-world
 #    build, and the first link fails with LNK1181 (e.g. angle_common.lib).
-#    The Skia GPU backend is chosen with -DSKIA_BACKEND=<backend>:
+#    The Skia GPU backend is chosen with -DPURIST_SKIA_BACKEND=<backend>:
 #    vulkan|gles on Linux (default vulkan), angle-dx11 on Windows,
-#    metal on macOS — see libgamewindow/CMakeLists.txt.
+#    metal on macOS — see libpurist/CMakeLists.txt.
 #
 #  All generated files (the executable) are written only inside the build
 #  directory; the build never touches the source tree.
@@ -67,8 +66,11 @@
 #  app matches per configuration (CMAKE_MSVC_RUNTIME_LIBRARY below).
 #
 #  The renderer threading contract (which thread owns the renderer per
-#  platform, and where the GPU submits happen) is documented in
-#  libgamewindow/CMakeLists.txt.
+#  platform, and where the GPU submits happen): macOS runs threaded — the
+#  game thread owns the renderer (init/frame/shutdown) and all the Metal
+#  submits; the UI/main thread only pumps events and drives the
+#  synchronous-resize handshake (docs/design/macos-metal-cocoa-resize.md).
+#  Linux and Windows run single-threaded — the UI thread owns the renderer.
 # ============================================================================
 cmake_minimum_required(VERSION 3.20)
 
@@ -121,8 +123,12 @@ endif()
 #             scene renders into the backend's scene texture). Configured
 #             through the three PURIST_* cache options below; the angle-dx11
 #             Skia libraries are built by the skia-world stage on first build.
-#    macOS:   libgamewindow (the C API + the per-OS renderer hooks)
-#             — unchanged until the platform moves to libpurist.
+#    macOS:   libpurist — the WindowCocoa display backend (an NSWindow with
+#             a CAMetalLayer content view) + the Metal-over-Skia overlay
+#             (the game thread renders into the per-frame drawables).
+#             Configured through the three PURIST_* cache options below; the
+#             metal Skia libraries are built by the skia-world stage on first
+#             build.
 # ----------------------------------------------------------------------------
 if(UNIX AND NOT APPLE)
     set(PURIST_DISPLAY_PLATFORM "WindowGTK4" CACHE STRING "")
@@ -135,6 +141,13 @@ elseif(WIN32)
     set(PURIST_DISPLAY_PLATFORM "WindowWin32" CACHE STRING "")
     set(PURIST_GRAPHICS_BACKEND "D3D11" CACHE STRING "")
     set(PURIST_SKIA_BACKEND "angle-dx11" CACHE STRING "")
+    add_subdirectory(libpurist)
+    set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
+    set(TETRIS_USE_LIBPURIST ON)
+elseif(APPLE)
+    set(PURIST_DISPLAY_PLATFORM "WindowCocoa" CACHE STRING "")
+    set(PURIST_GRAPHICS_BACKEND "Metal" CACHE STRING "")
+    set(PURIST_SKIA_BACKEND "metal" CACHE STRING "")
     add_subdirectory(libpurist)
     set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
     set(TETRIS_USE_LIBPURIST ON)
@@ -155,8 +168,8 @@ target_include_directories(tetrisback PUBLIC
 #  tetrisfront — the game's platform-agnostic Skia scene renderer + game loop.
 #  The renderer drives the UI library through the cross-platform Skia API: on
 #  Linux/Windows the libpurist Skia overlay (the scene canvas is handed to the
-#  frontend per frame), on macOS the libgamewindow platform renderer
-#  (gamewindow::Renderer, ui/renderer.h).
+#  frontend per frame), on macOS the libpurist Metal overlay (the game thread
+#  renders into the per-frame drawables; SkiaMetalOverlay).
 # ----------------------------------------------------------------------------
 add_library(tetrisfront STATIC
     frontend/renderer.cpp

@@ -242,7 +242,74 @@ layering as Windows, with one hard requirement from you:
    Metal/Cocoa headers stubbed if needed), plus a full non-macOS link
    regression (vulkan build must stay green).
 
+#### 2.1.1 Status — items 1–6 DONE on this machine
+
+Deviations from the checklist text above (all deliberate; the plan text
+predates the implementation):
+
+- **Item 1**: `WindowCocoa.{h,mm}` is a NEW backend file
+  (`libpurist_graphics/src/purist/graphics/macos/`), not an edit of the
+  throwing `MetalDisplayBackend` stubs — the stub's factory was dropped from
+  the APPLE CMake sources (it would duplicate the real `createVisualProvider`
+  in `WindowCocoa.mm`); the stub files stay on disk, built by no platform.
+  `EventLoopMacOS` is the real poll-less pump (an exact `EventLoopWin32::run`
+  mirror minus the poll half — the NSApp pump with the per-pump synchronous
+  repaint lives in the backend's `processFd`; `getEventHandles` returns `{}`).
+- **Item 3**: the framework links are `-framework Cocoa` /
+  `-framework QuartzCore` / `-framework Metal` (Cocoa from
+  `purist_graphics` PUBLIC, Metal + QuartzCore from `purist_graphics_skia`
+  PUBLIC on the metal branch) — no separate AppKit flag (the Cocoa umbrella
+  includes it). Host-default out dir = plain `out/static-{debug,release}`
+  (no SKIA_OUT_DIR), as 2.2 says.
+- **Item 4**: the threaded main() lives under `#ifdef __APPLE__` inside the
+  `TETRIS_USE_LIBPURIST` section (game thread runs `TetrisFrontend::run`;
+  main pumps + `requestStop`/`uiShutdownRequested`/`join` — no
+  `shutdownNow()`: the renderer teardown runs on the game thread inside
+  `run()`, before main destroys the backend). The libgamewindow `#else`
+  branch is kept as DEAD CODE (built by no platform) until Part 4 deletes
+  it — per the "do not simplify it away" requirement. The unified mapKey
+  gained the kVK_* cases (the libgamewindow cocoa set: 123/0 Left, 124/2
+  Right, 125/1 Down, 126/13/7 CW, 6 CCW, 49 Drop, 35 Pause, 15 Restart,
+  12/53 Quit — no duplicate case labels with the xkb/VK ranges).
+- **Item 6 verification** (better than planned — NO Metal/Cocoa stubs were
+  needed): `SkiaMetalOverlay.h` deliberately carries no Metal/Cocoa includes
+  (the handles are `void*`), so every touched C++ TU was syntax-checked with
+  its real Linux compile command + `-D__APPLE__ -DPURIST_SKIA_METAL=1
+  -DSK_BUILD_FOR_UNIX=1 -fsyntax-only` (the SK_BUILD_FOR_UNIX define skips
+  Skia's `TargetConditionals.h` include; the metal branches gate on
+  PURIST_SKIA_METAL, not __APPLE__): `renderer.cpp`, `tetris_frontend.cpp`,
+  `main.cpp`, `SkiaOverlay.cpp`, `DisplayContentsSkia.cpp` — all green.
+  `EventLoopMacOS.cpp` compiled natively — green. The two `.mm` files got
+  structural checks (brace/paren/bracket balance outside strings/comments,
+  `@interface`/`@implementation` ↔ `@end` pairing, the `g_fsPhase`
+  definition/extern pair, and the ObjC message-send surface diffed against
+  the libgamewindow originals — the only deltas are deliberate:
+  `modifierFlags` key forwarding, the MRC `release` calls, the
+  `[view window]` borrow).
+  **Two real compile bugs found + fixed** by this pass — both would have
+  failed the Mac build: `SkiaOverlay.cpp` included the overlay via
+  `"SkiaMetalOverlay.h"` (the public header lives in
+  `include/purist/graphics/skia/`, not next to the .cpp like the private
+  sibling overlays — now the canonical `<purist/graphics/skia/...>` path),
+  and `DisplayContentsSkia.cpp` called
+  `asMetalOverlay()->setNativeSceneView()` without including the complete
+  type (only the forward declaration was in scope).
+- **Linux regression**: full rebuild green (the vulkan/GTK4 path is
+  untouched except the additive mapKey cases). The e2e re-run
+  (`TETRIS_SEED=42 TETRIS_SMOKE_TEST=6 TETRIS_SCREENSHOT=2`) is pending an
+  UNLOCKED GNOME session (a locked session starves the GTK4 frame callback —
+  environmental, per Part 4.4).
+
+The check scripts are kept in `scripts/` (`apple_sim_check.py`,
+`apple_sim_check2.py`, `mm_struct_check.py`) for re-runs after further
+edits.
+
 ### 2.2 Handoff to your Mac
+
+Part 2 changed the **libpurist submodule** (WindowCocoa.{h,mm},
+SkiaMetalOverlay.{h,mm}, EventLoopMacOS.{h,cpp}, the DisplayContents*/
+SkiaOverlay hook edits, and the four CMakeLists) — commit + push libpurist
+FIRST, then update tetris's gitlink to that commit (you handle all git).
 
 After Part 2 lands and libpurist is pushed again (you handle the git push),
 on the Mac:
@@ -301,9 +368,16 @@ Same matrix shape as Windows (1.2), with macOS-specific criteria and tools.
   Diagnostics pane; `MTLCaptureCommands`/`MetalCaptureEncoder` for the exact
   failing frame.
 - **Startup failures**: the `[tetris] FATAL: ...` stderr line names the throw
-  site; the init order to check is device/queue → scene texture →
-  `setNativeGraphicsContext` hook → negotiateMode → window (mirrors Windows;
-  hook **before** negotiateMode).
+  site. The macOS init order is NOT the Windows one — threaded mode has no
+  negotiateMode. Check it in this order: (1) MAIN thread:
+  `createVisualProvider` → `WindowCocoa::Impl::init` (NSApp + menu → window →
+  CAMetalLayer created + installed → `setNativeGraphicsContext` adopts the
+  device + view into the overlay, once → show); (2) GAME thread:
+  `TetrisFrontend::run` → `Renderer::init` → `SkiaMetalOverlay::init`
+  (MakeMetal + newCommandQueue over the ADOPTED device — every CAMetalLayer
+  write after creation happens on this thread) → `initTextures`. A throw
+  before the window appears points at step (1); a black window with the game
+  running points at the layer/drawable path in step (2).
 - **General rule**: any semantic deviation from
   `libgamewindow/platform/cocoa/{window,renderer}.mm` is a porting bug — diff
   against it before theorizing about macOS behavior.
@@ -317,8 +391,10 @@ Only once Windows (Part 1) **and** macOS (Parts 2–3) pass on your machines:
 1. Remove the `add_subdirectory(libgamewindow)` fallback and the APPLE
    libgamewindow branch from the root `CMakeLists.txt`; delete the
    `libgamewindow/` directory; drop `gamewindow` from every target's link
-   set and from `main.cpp`'s remaining `#else` branches (they should be gone
-   after Part 2 anyway).
+   set and from the dead legacy blocks kept through Part 2 (built by no
+   platform, all still compile-guarded): `main.cpp`'s libgamewindow `#else`
+   main, `frontend/renderer.{h,cpp}`'s `gamewindow::createRenderer` path,
+   `frontend/tetris_frontend.{h,cpp}`'s libgamewindow mode blocks.
 2. Delete the **TEMP-TEST `TETRIS_RESIZE_TEST` hooks** and their comments
    from `libpurist/libpurist_graphics/src/purist/graphics/linux/GTK4DisplayBackend.cpp`
    and `.../win32/WindowWin32.cpp` (and the new cocoa backend) — they were

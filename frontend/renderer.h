@@ -27,17 +27,22 @@
 //  no-ops (the Skia adapter flushes after drawIntoSurface returns); the
 //  screenshot reads the overlay's scene surface back through Skia.
 //
-//  macOS (libgamewindow): this class OWNS a platform renderer
-//  (gamewindow::createRenderer()) and drives it — the frame flow is
-//  init -> resize -> prepare view -> scene build -> draw -> flush ->
-//  handover, with the platform hooks filling in the marked points:
+//  macOS (libpurist, TETRIS_USE_LIBPURIST + __APPLE__): threaded mode —
+//  this class drives the libpurist Metal overlay (SkiaMetalOverlay)
+//  directly: the frame flow is init (the overlay builds the Metal stack
+//  over the CAMetalLayer the WindowCocoa backend installed on the MAIN
+//  thread) -> resize -> prepare view (the next drawable, wrapped as the
+//  render surface) -> scene build -> draw -> flush -> present (render),
+//  endFrame (flush + presentFrame), syncPresent (the synchronous-resize
+//  handshake — the frame's present moves to the UI thread, uiPresentFrame)
+//  and the screenshot (the overlay's blit readback + writeBmp below).
 //
-//    libgamewindow/platform/cocoa/renderer.{h,mm}    gamewindow::platform::cocoa::Renderer
-//        Metal; Skia presents to the window (threaded mode).
-//
-//  (libgamewindow's win32 renderer — GL on ANGLE over the UI layer's D3D11
-//  device — is no longer driven: the Windows build moved to libpurist's
-//  WindowWin32 + ANGLE overlay; it stays until libgamewindow is removed.)
+//  The legacy (libgamewindow, !TETRIS_USE_LIBPURIST) build: this class
+//  OWNS a platform renderer (gamewindow::createRenderer()) and drives it
+//  through render() — the same frame flow, with the platform hooks
+//  (libgamewindow/platform/{cocoa,win32}/renderer.*) filling in the marked
+//  points. No platform builds this anymore (all three moved to libpurist);
+//  it stays until libgamewindow is removed.
 //
 //  The dependency is one-way: the game depends on the UI library, never the
 //  other way around.
@@ -122,8 +127,13 @@ public:
     bool init(const UiWindow* win);
 #else
     // Build the common textures on the libpurist overlay's GrDirectContext
-    // (the Vulkan Skia overlay owns the context + the offscreen scene image;
-    // this class keeps a reference for the screenshot readback).
+    // (the overlay owns the context + the scene surface; this class keeps a
+    // reference for the screenshot readback). Linux: the Vulkan overlay's
+    // offscreen scene image; Windows: the ANGLE pbuffer; macOS: the Metal
+    // overlay's init() runs FIRST (the game thread builds the command queue +
+    // the GrDirectContext over the adopted CAMetalLayer's device — the
+    // WindowCocoa backend installed the layer on the main thread before the
+    // window was shown), the textures upload on that context.
     bool init(std::shared_ptr<purist::graphics::skia::SkiaOverlay> overlay);
 #endif
 
@@ -139,29 +149,49 @@ public:
     bool renderScene(const TetrisBackend::Snapshot& s, uint32_t pixelW,
                      uint32_t pixelH, SkCanvas* canvas);
 
-#ifndef TETRIS_USE_LIBPURIST
-    // Build the scene and draw it on the platform renderer's surface (the
-    // frame flow: resize -> prepare view -> scene build -> draw).
+#if !defined(TETRIS_USE_LIBPURIST) || defined(__APPLE__)
+    // Build the scene and draw it on the platform's per-frame surface (the
+    // frame flow: resize -> prepare view -> scene build -> draw). Legacy
+    // (libgamewindow): the platform renderer's surface; macOS (libpurist):
+    // the Metal overlay's per-frame drawable (the frame is skipped — false —
+    // when the overlay's freeze gate drops it or no drawable is available).
     bool render(const TetrisBackend::Snapshot& s, uint32_t pixelW, uint32_t pixelH);
 #endif
 
-    // End the frame (submit the draws; then the platform's frame handover —
-    // on libgamewindow/Linux the rendered frame is exported as a dma-buf and
-    // handed to the UI layer). A no-op on libpurist: the Skia adapter
+    // End the frame (submit the draws; then the platform's frame handover).
+    // Linux/Windows (libpurist): a no-op — the Skia adapter
     // flushAndSubmits the context right after drawIntoSurface returns, and
-    // the overlay presents the scene image as a dma-buf itself.
+    // the overlay presents the scene image as a dma-buf itself. macOS
+    // (libpurist): flushAndSubmit + the overlay's presentFrame (the drawable
+    // handover; on a synchronous resize frame the drawable is stashed for the
+    // UI thread's uiPresentFrame instead). Legacy (libgamewindow):
+    // flushAndSubmit + the platform renderer's present hook.
     void endFrame();
 
     // Block until the frame submitted by the preceding endFrame() has been
-    // presented to the native surface. A no-op on libpurist (the dma-buf
-    // handover is synchronous inside the frame callback).
+    // presented to the native surface. Linux/Windows (libpurist): a no-op
+    // (the dma-buf handover is synchronous inside the frame callback).
+    // macOS (libpurist): the overlay's syncPresent (the synchronous-resize
+    // handshake; otherwise an empty command buffer on the serial queue).
+    // Legacy (libgamewindow): the platform renderer's sync hook.
     void syncPresent();
-#ifdef TETRIS_USE_LIBPURIST
-    // No-ops on libpurist: the synchronous-resize path (a blocked UI thread
-    // waiting for one presented frame) only exists on the libgamewindow
-    // platforms — macOS moves the frame's present to the UI thread
-    // (uiPresentFrame) so it commits with the window's new bounds; the other
-    // platforms present with the frame.
+#if defined(TETRIS_USE_LIBPURIST) && defined(__APPLE__)
+    // macOS (libpurist): forwarded to the Metal overlay (the
+    // synchronous-resize handshake lives there): mark the NEXT
+    // prepareView/presentFrame as a synchronous resize frame (the UI thread
+    // is blocked in repaintSynchronous waiting for exactly this frame to be
+    // presented), and present the frame flushed by the preceding endFrame()
+    // FROM THE CALLER (the UI (main) thread) — inside the resize
+    // CATransaction (presentsWithTransaction), so the new-size content and
+    // the window's new bounds commit together (same refresh, no one-frame
+    // gap on zoom / restore). Defined in renderer.cpp (the overlay's full
+    // type is only included there).
+    void setSyncResize(bool sync);
+    void uiPresentFrame();
+#elif defined(TETRIS_USE_LIBPURIST)
+    // No-ops on libpurist (Linux/Windows): the synchronous-resize path (a
+    // blocked UI thread waiting for one presented frame) only exists on
+    // macOS — the other platforms present with the frame.
     void setSyncResize(bool) {}
     void uiPresentFrame() {}
 #else
@@ -182,9 +212,11 @@ public:
     void uiPresentFrame() { m_plat->uiPresentFrame(); }
 #endif
 
-    // Ask for a screenshot: on libgamewindow the platform's capture path;
-    // on libpurist the overlay's scene surface is flushed, read back
-    // through Skia and written as a BMP (frontend/renderer.cpp).
+    // Ask for a screenshot: Linux/Windows (libpurist) the overlay's scene
+    // surface is read back through Skia; macOS (libpurist) the Metal overlay
+    // blits the frame's drawable into a buffer; legacy (libgamewindow) the
+    // platform renderer's capture path. All three write the BMP here
+    // (frontend/renderer.cpp, writeBmp).
     void requestScreenShot(const char* path);
 
 private:
