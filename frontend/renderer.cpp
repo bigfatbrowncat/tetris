@@ -18,9 +18,6 @@
 //       overlay directly (render: resize -> prepareView -> the drawable's
 //       surface; endFrame: flush + presentFrame; the screenshot: the
 //       overlay's blit readback + writeBmp below).
-//   (legacy, !TETRIS_USE_LIBPURIST: the libgamewindow platform renderer —
-//       this class owns a gamewindow::Renderer and drives it through
-//       render(); no platform builds it anymore.)
 #include "renderer.h"
 
 #include "font.h"
@@ -41,14 +38,12 @@
 #include <modules/svg/include/SkSVGDOM.h>
 #include <modules/svg/include/SkSVGRenderContext.h>  // SkSVGPresentationContext
 
-#ifdef TETRIS_USE_LIBPURIST
 #include <purist/graphics/skia/SkiaOverlay.h>
 #include <utility>  // std::swap (the screenshot readback)
 #ifdef __APPLE__
 // The Metal overlay (the frontend's Renderer drives it directly on macOS:
 // the frame flow, the synchronous-resize handshake, the screenshot readback).
 #include <purist/graphics/skia/SkiaMetalOverlay.h>
-#endif
 #endif
 
 #include <algorithm>
@@ -392,19 +387,9 @@ float digitToneCurve(const float* tab, float v) {
 
 }  // namespace
 
-#ifndef TETRIS_USE_LIBPURIST
-Renderer::Renderer() : m_plat(gamewindow::createRenderer()) {}
-#else
 Renderer::Renderer() {}
-#endif
 Renderer::~Renderer() {}
 
-#ifndef TETRIS_USE_LIBPURIST
-bool Renderer::init(const UiWindow* win) {
-    if (!m_plat->platformInit(win)) return false;
-    return initTextures();
-}
-#else
 bool Renderer::init(std::shared_ptr<purist::graphics::skia::SkiaOverlay> overlay) {
     // The overlay (owned by the contents-handler adapter) owns the GPU
     // stack + the GrDirectContext; keep a reference (the scene surface is
@@ -429,11 +414,10 @@ bool Renderer::init(std::shared_ptr<purist::graphics::skia::SkiaOverlay> overlay
     if (!m_gr) return false;
     return initTextures();
 }
-#endif
 
-// The common texture setup (both UI libraries): the font atlas, the field
-// artwork, the brick/frame SVG raster cache and the digit textures — all
-// uploaded through gr() (the platform renderer's / the overlay's context).
+// The common texture setup: the font atlas, the field artwork, the
+// brick/frame SVG raster cache and the digit textures — all uploaded
+// through gr() (the overlay's context).
 bool Renderer::initTextures() {
     // Font atlas: build the 128x72 RGBA8 (white glyphs + white strip) into a
     // CPU buffer, then upload it as a raster SkImage. The glyphs are either
@@ -464,12 +448,6 @@ bool Renderer::initTextures() {
 
 void Renderer::shutdown() {
     if (!ok) return;
-#ifndef TETRIS_USE_LIBPURIST
-    // The GL backend needs its context current while the GPU resources and
-    // the GrDirectContext are destroyed (their destructors issue GL calls);
-    // the other backends have nothing to do here.
-    m_plat->platformPreContextDestroy();
-#endif
     // Release every GPU-backed image first: each one holds a reference to the
     // GrDirectContext's image context, and unref'ing the last one destroys the
     // context — whose destructor flushes and submits outstanding GPU work on
@@ -487,7 +465,6 @@ void Renderer::shutdown() {
     m_glowBoxImg = nullptr;
     m_glowBoxImgNext = nullptr;
     m_sparkleImgs.clear();
-#ifdef TETRIS_USE_LIBPURIST
     // The overlay (and with it the GrDirectContext + the GPU stack) is
     // owned by the libpurist contents-handler adapter, which outlives this
     // call: drop this class's references now, while everything is still
@@ -513,38 +490,13 @@ void Renderer::shutdown() {
 #endif
     m_gr.reset();
     m_overlay.reset();
-#else
-    // Then the render surface (it holds backend views into the platform's
-    // resources) and the GrDirectContext (its destructor flushes and syncs
-    // the outstanding GPU work on the platform device, which is still
-    // alive), and finally the platform's own objects.
-    m_plat->releaseContext();
-    m_plat->platformShutdown();
-#endif
     ok = false;
 }
 
-#ifndef TETRIS_USE_LIBPURIST
+#ifdef __APPLE__
 bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph) {
     if (!ok || pw == 0 || ph == 0) return false;
-    // The platform renderer tracks the size: resize() runs platformResize
-    // only when (pw, ph) differs from the last successful size (1 = resized
-    // now, 0 = unchanged, -1 = failed — the frame is then skipped and the
-    // next frame retries).
-    if (m_plat->resize(pw, ph) < 0) return false;
-    // Per-frame view setup (the Metal nextDrawable + surface wrap; the GL
-    // context bind). Must run before the canvas is obtained: on the platforms
-    // that wrap a per-frame drawable it (re)creates the surface.
-    m_plat->platformPrepareView();
-    SkSurface* surface = m_plat->surface();
-    if (!surface) return false;
-    return renderScene(s, pw, ph, surface->getCanvas());
-}
-#elif defined(__APPLE__)
-bool Renderer::render(const TetrisBackend::Snapshot& s, uint32_t pw, uint32_t ph) {
-    if (!ok || pw == 0 || ph == 0) return false;
-    // The Metal overlay drives the frame through the same fixed order the
-    // legacy render() above drives the platform renderer: resize (the
+    // The Metal overlay drives the frame through a fixed order: resize (the
     // overlay tracks the size itself — contentsScale + drawableSize in
     // device pixels) -> prepareView (the freeze gate + the next drawable
     // wrapped as the render surface) -> the scene into the drawable's
@@ -575,10 +527,9 @@ void Renderer::uiPresentFrame() {
 #endif
 
 // Build the scene for this frame and draw it into `canvas` (the world CTM is
-// set up here). The libgamewindow render() above wraps this with the
-// platform's resize + surface handling; the libpurist frontend passes the
-// overlay's scene canvas (the overlay re-creates it on resize, so there is
-// nothing to resize here).
+// set up here). macOS's render() above wraps this with the overlay's resize +
+// drawable handling; the libpurist frontend passes the overlay's scene canvas
+// (the overlay re-creates it on resize, so there is nothing to resize here).
 bool Renderer::renderScene(const TetrisBackend::Snapshot& s, uint32_t pw,
                            uint32_t ph, SkCanvas* canvas) {
     if (!ok || pw == 0 || ph == 0 || !canvas) return false;
@@ -801,11 +752,8 @@ bool Renderer::renderScene(const TetrisBackend::Snapshot& s, uint32_t pw,
     return submitted;
 }
 
-#ifdef TETRIS_USE_LIBPURIST
 // Screenshot: 4-byte pixels (RGBA premultiplied; the alpha is 255 everywhere,
 // so premultiplied == straight); we write a 24-bit BMP (B G R order).
-// (Ported from libgamewindow's writeBmp, ui/renderer.cpp — the frontend owns
-// the capture now.)
 static void writeBmp(const char* path, uint32_t w, uint32_t h, uint32_t pitch,
                      const uint8_t* data, bool yflip, bool isBgra) {
     uint32_t rowBytes = w * 3;
@@ -874,8 +822,7 @@ void Renderer::requestScreenShot(const char* path) {
     // after drawIntoSurface returns): submit them first, so the readback
     // sees the frame that is about to be presented.
     if (GrDirectContext* gr = m_gr.get()) gr->flushAndSubmit();
-    // Default capture: read the overlay's scene surface back through Skia
-    // (the same offscreen-image readback the libgamewindow GTK renderer did).
+    // Default capture: read the overlay's scene surface back through Skia.
     const sk_sp<SkSurface> surface = m_overlay->getSkiaSurface();
     if (!surface) { fprintf(stderr, "[tetris] screenshot: no surface\n"); return; }
     sk_sp<SkImage> snap = surface->makeImageSnapshot();
@@ -890,9 +837,7 @@ void Renderer::requestScreenShot(const char* path) {
     // frame on the Vulkan readback path (Linux): swapping them back here is
     // what makes the saved BMP match what the window shows. The ANGLE-over-
     // D3D11 path (Windows) reads the kRGBA_8888 scene surface back through
-    // glReadPixels — native RGBA order, no swap (libgamewindow's win32
-    // screenshot read the R8G8B8A8 scene texture back the same way: RGBA
-    // bytes, writeBmp(isBgra=false)).
+    // glReadPixels — native RGBA order, no swap.
 #ifndef _WIN32
     for (size_t i = 0; i + 3 < px.size(); i += 4) std::swap(px[i], px[i + 2]);
 #endif
@@ -951,43 +896,6 @@ void Renderer::requestScreenShot(const char* path) {
     writeBmp(path, w, h, w * 4, px.data(), /*yflip=*/false, /*isBgra=*/true);
 }
 #endif  // __APPLE__
-#else
-void Renderer::endFrame() {
-    if (!ok) return;
-    // flushAndSubmit, not flush: in this Skia (Ganesh, post-GrDrawingManager split)
-    // flush() only RECORDS the ops into the current backend command buffer; a separate
-    // submit() is required to send the work to the GPU queue (GrDirectContext.h).
-    // With flush() alone the Vulkan queue was only submitted by Skia's internal
-    // 100-render-pass safety cap (kMaxRenderPassesBeforeFlush), so the scene image
-    // (and its dma-buf) updated once per ~100 frames instead of every frame.
-    static uint32_t s_endFrameCount = 0;
-    static bool s_abandonedLogged = false;
-    if (GrDirectContext* gr = m_plat->gr()) {
-        auto fr = gr->flushAndSubmit();
-        ++s_endFrameCount;
-        if (!fr.fSuccess) {
-            fprintf(stderr, "[tetris] endFrame #%u: flushAndSubmit FAILED\n",
-                    s_endFrameCount);
-        }
-        if (gr->abandoned() && !s_abandonedLogged) {
-            s_abandonedLogged = true;
-            fprintf(stderr, "[tetris] endFrame #%u: context ABANDONED\n",
-                    s_endFrameCount);
-        }
-    }
-    m_plat->platformPresentFrame();
-}
-
-void Renderer::syncPresent() {
-    if (!ok) return;
-    m_plat->platformSyncPresent();
-}
-
-void Renderer::requestScreenShot(const char* path) {
-    if (!ok) return;
-    m_plat->platformRequestScreenShot(path);
-}
-#endif
 
 // y0 = bottom, y1 = top (world y grows up). v grows down in the texture.
 // grow (world units, per side) inflates the quad so adjacent solid quads

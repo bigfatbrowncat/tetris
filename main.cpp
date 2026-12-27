@@ -51,8 +51,6 @@
 //  auto-repeat is ignored (its delay and rate vary from system to system).
 // ============================================================================
 
-#ifdef TETRIS_USE_LIBPURIST
-
 #include "tetris_frontend.h"
 
 #include <purist/Platform.h>
@@ -78,8 +76,7 @@ namespace pgs = purist::graphics::skia;
 // layoutCode = rawCode = the kVK_* hardware key code. All backends
 // deduplicate the system's key auto-repeat (repeat == true on the re-fires
 // of a held key) and flush the held keys when the window loses focus. Map
-// the codes to backend keys and push them into the frontend (port of
-// libgamewindow's gtk/mapKey + win32/mapKey + cocoa/mapKey: the literal
+// the codes to backend keys and push them into the frontend (the literal
 // values are the xkb keysym codes, the VK codes and the kVK_* codes — no
 // GTK/D3D/Cocoa includes needed here).
 class TetrisKeyboard : public pi::KeyboardHandler {
@@ -243,111 +240,3 @@ int main() {
     }
 }
 #endif  // __APPLE__
-
-#else  // legacy libgamewindow wiring — DEAD CODE (no platform builds this
-        // anymore: all three moved to libpurist above); it stays in the tree
-        // until libgamewindow is removed (phase 7 / Part 4).
-
-#include "tetris_frontend.h"
-#include "ui/window.h"
-
-#include <cstdio>
-#include <thread>
-
-using namespace tetris;           // TetrisBackend
-using namespace tetris::frontend; // TetrisFrontend
-
-// Map the UI layer's logical keys to backend input events.
-static TetrisBackend::Key toBackendKey(int k) {
-    switch (k) {
-        case KEY_LEFT:    return TetrisBackend::Key::Left;
-        case KEY_RIGHT:   return TetrisBackend::Key::Right;
-        case KEY_DOWN:    return TetrisBackend::Key::Down;
-        case KEY_CW:      return TetrisBackend::Key::RotateCW;
-        case KEY_CCW:     return TetrisBackend::Key::RotateCCW;
-        case KEY_DROP:    return TetrisBackend::Key::HardDrop;
-        case KEY_PAUSE:   return TetrisBackend::Key::Pause;
-        case KEY_RESTART: return TetrisBackend::Key::Restart;
-        case KEY_QUIT:    return TetrisBackend::Key::Quit;
-        default:          return TetrisBackend::Key::None;
-    }
-}
-
-static void onFrameSync(uint32_t w, uint32_t h, void* user) {
-    TetrisFrontend* fe = static_cast<TetrisFrontend*>(user);
-    fe->repaintSynchronous(w, h);
-}
-
-// The frame callback driver (Windows composition window): one game iteration
-// with the new pixel size; the scene lands in the shared texture, which the
-// UI layer presents right after this returns.
-static void onFrameDriver(uint32_t w, uint32_t h, double dt, void* user) {
-    TetrisFrontend* fe = static_cast<TetrisFrontend*>(user);
-    fe->frame(w, h, dt);
-}
-
-int main() {
-    uiInit();
-    // TETRIS_WINDOW_SIZE="w h" (test hook, like TETRIS_SMOKE_TEST): the outer
-    // window size in device pixels; the default is 640x640.
-    uint32_t winW = 640, winH = 640;
-    if (const char* e = ::getenv("TETRIS_WINDOW_SIZE")) {
-        if (sscanf(e, "%u %u", &winW, &winH) == 2 && winW >= 32 && winH >= 32) {
-            fprintf(stderr, "[tetris] window size override: %ux%u\n", winW, winH);
-        } else {
-            fprintf(stderr, "[tetris] bad TETRIS_WINDOW_SIZE '%s' (want 'w h'); using 640x640\n", e);
-        }
-    }
-    const UiWindow* window = uiCreateWindow(winW, winH, "Tetris");
-    if (!window) {
-        fprintf(stderr, "[tetris] failed to create window\n");
-        return 1;
-    }
-
-    TetrisFrontend frontend;
-    uiSetFrameSyncCallback(&onFrameSync, &frontend);
-
-    if (window->offscreen) {
-        // Windows composition path: the game runs on this (UI) thread, driven
-        // from the frame callback. The renderer is single-threaded and
-        // must be initialized on this thread before the first callback
-        // renders.
-        if (!frontend.init(window)) {
-            fprintf(stderr, "[tetris] renderer init failed\n");
-            uiShutdown();
-            return 1;
-        }
-        uiSetFrameDriver(&onFrameDriver, &frontend);
-        while (!frontend.loopDone()) {
-            uiPumpEvents(0.016);
-            int k, down = 0;
-            while ((k = uiPopKey(&down)) != KEY_NONE)
-                frontend.pushKey(toBackendKey(k), down != 0);
-            if (uiShouldQuit()) frontend.requestStop();
-        }
-        frontend.shutdownNow();
-    } else {
-        // macOS: a dedicated game thread owns the renderer; the UI thread pumps
-        // events and resizes the canvas synchronously (canvas and window land
-        // in the same frame).
-        std::thread gameThread(&TetrisFrontend::run, &frontend, window);
-        while (!frontend.loopDone()) {
-            uiPumpEvents(0.016);
-            int k, down = 0;
-            while ((k = uiPopKey(&down)) != KEY_NONE)
-                frontend.pushKey(toBackendKey(k), down != 0);
-            uint32_t pw, ph;
-            uiWindowSize(&pw, &ph);
-            frontend.repaintSynchronous(pw, ph);
-            uiCommitFrame();
-            if (uiShouldQuit()) frontend.requestStop();
-        }
-        frontend.uiShutdownRequested();
-        gameThread.join();
-    }
-
-    uiShutdown();
-    return 0;
-}
-
-#endif  // TETRIS_USE_LIBPURIST

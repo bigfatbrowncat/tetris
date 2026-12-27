@@ -1,42 +1,28 @@
 // ============================================================================
 //  TetrisFrontend — the Skia-based frontend.
 //  ---------------------------------------------------------------------------
-//  Owns the game loop: drives a TetrisBackend and a Renderer. Three modes:
+//  Owns the game loop: drives a TetrisBackend and a Renderer. Two modes:
 //
-//  libpurist (Linux/Windows, TETRIS_USE_LIBPURIST): the frontend IS the
-//  libpurist contents handler (SkiaDisplayContentsHandler) — chooseMode()
-//  negotiates the window size and initializes the renderer before the window
-//  is created, drawIntoSurface() runs one game iteration per frame inside the
-//  display backend's frame callback (WindowGTK4 on Linux, WindowWin32 on
-//  Windows; the Skia overlay — Vulkan on Linux, ANGLE-over-D3D11 on Windows —
-//  owns the scene surface; the frontend draws into the canvas it is handed).
+//  libpurist (Linux/Windows): the frontend IS the libpurist contents
+//  handler (SkiaDisplayContentsHandler) — chooseMode() negotiates the window
+//  size and initializes the renderer before the window is created,
+//  drawIntoSurface() runs one game iteration per frame inside the display
+//  backend's frame callback (WindowGTK4 on Linux, WindowWin32 on Windows;
+//  the Skia overlay — Vulkan on Linux, ANGLE-over-D3D11 on Windows — owns
+//  the scene surface; the frontend draws into the canvas it is handed).
 //  The platform's event loop is stopped when the smoke test ends or the game
 //  quits; shutdownNow() tears everything down after the loop returns.
 //
-//  libpurist threaded (macOS, TETRIS_USE_LIBPURIST + __APPLE__): run() runs
-//  the loop on a dedicated game thread — it owns the Renderer and all the
-//  Metal submits (the libpurist Metal overlay draws into the WindowCocoa
-//  backend's CAMetalLayer drawables); the main thread pumps the Cocoa event
-//  loop and drives the synchronous-resize handshake (the backend's
-//  onFrameSync hook -> repaintSynchronous; the frame's present moves to the
-//  main thread so it commits with the window's new bounds). The game-end
-//  path stops the platform's event loop through m_platform; the window-close
-//  path stops it the other way round (main() then signals + joins the game
-//  thread, which tears the renderer down itself).
-//
-//  Callback (libgamewindow's Windows composition window): the game runs on
-//  the UI thread, driven from the composition window's frame callback (paced
-//  by the vsync present). init() prepares the renderer single-threaded on the
-//  UI thread, frame() runs one update+render iteration inside the callback,
-//  and shutdownNow() tears everything down. The modes communicate through
-//  atomics and a small mutex-guarded key queue. (Legacy: Windows builds now
-//  go through the libpurist mode above — this mode only remains for the
-//  libgamewindow build, where nothing drives it.)
-//
-//  The macOS threaded mode drives the libpurist Metal overlay directly
-//  (frontend/renderer.h documents the frame flow); the libgamewindow modes
-//  drive the libgamewindow UI library (platform/cocoa/renderer.* behind the
-//  generic gamewindow::Renderer interface that the game's Renderer owns).
+//  libpurist threaded (macOS): run() runs the loop on a dedicated game
+//  thread — it owns the Renderer and all the Metal submits (the libpurist
+//  Metal overlay draws into the WindowCocoa backend's CAMetalLayer
+//  drawables); the main thread pumps the Cocoa event loop and drives the
+//  synchronous-resize handshake (the backend's onFrameSync hook ->
+//  repaintSynchronous; the frame's present moves to the main thread so it
+//  commits with the window's new bounds). The game-end path stops the
+//  platform's event loop through m_platform; the window-close path stops it
+//  the other way round (main() then signals + joins the game thread, which
+//  tears the renderer down itself).
 // ============================================================================
 #pragma once
 
@@ -50,9 +36,6 @@
 #include <vector>
 
 #include "tetris_backend.h"
-#ifndef TETRIS_USE_LIBPURIST
-#include "ui/window.h"
-#else
 #include <list>
 #include <string>
 
@@ -62,26 +45,16 @@
 #include <purist/graphics/Mode.h>
 #include <purist/graphics/skia/DisplayContentsSkia.h>
 namespace pgs = purist::graphics::skia;  // the contents-handler namespace
-#endif
-
-class SkCanvas;  // doFrame's optional canvas (the full header is included
-                 // above under TETRIS_USE_LIBPURIST; a forward declaration
-                 // is all the libgamewindow modes need).
 
 namespace tetris::frontend {
 
 class Renderer;
 
-class TetrisFrontend
-#ifndef TETRIS_USE_LIBPURIST
-    // The libgamewindow modes: not a libpurist handler (plain class).
-#else
-    // The libpurist mode: the frontend IS the contents handler — the Skia
-    // adapter (DisplayContentsHandlerForSkia) calls chooseMode() to negotiate
-    // the window size / init the renderer before the window is created, and
-    // drawIntoSurface() every frame from the GTK4 backend's render callback.
-    : public pgs::SkiaDisplayContentsHandler
-#endif
+// The frontend IS the libpurist contents handler — the Skia adapter
+// (DisplayContentsHandlerForSkia) calls chooseMode() to negotiate the window
+// size / init the renderer before the window is created, and drawIntoSurface()
+// every frame from the display backend's render callback.
+class TetrisFrontend : public pgs::SkiaDisplayContentsHandler
 {
 public:
     TetrisFrontend();
@@ -96,7 +69,6 @@ public:
     // game's own repeater (TetrisBackend) decides when a held key repeats.
     void pushKey(TetrisBackend::Key k, bool down);
 
-#ifdef TETRIS_USE_LIBPURIST
     // --- libpurist contents-handler overrides --------------------------------
     // The libpurist handler chain (title / chooseMode / drawIntoSurface).
 
@@ -154,29 +126,11 @@ public:
     // Tear everything down (run the GPU shutdown while the libpurist stack
     // is still alive). Linux/Windows: main() calls this right after
     // Platform::run() returns, BEFORE the platform/handler objects are
-    // destroyed. (The macOS threaded mode does its teardown inside run();
-    // legacy: on the UI thread after the last frame().)
+    // destroyed. (The macOS threaded mode does its teardown inside run().)
     void shutdownNow();
-#else
 
-    // --- threaded mode (libgamewindow, macOS) --------------------------------
-    // Run the game loop on the calling thread.
-    // win: native window data from the UI layer (window handle +
-    // platform context handles for the renderer's platformInit).
-    void run(const UiWindow* win);
-
-    // --- callback mode (libgamewindow, Windows composition window) -----------
-    // Initialize the renderer on the calling (UI) thread. Must be called
-    // before frame(); the renderer is then driven single-threaded from that
-    // thread.
-    bool init(const UiWindow* win);
-    // One game iteration: update + render + endFrame. Called from the GL
-    // area's render callback (the UI thread) with the new pixel size.
-    void frame(uint32_t pixelW, uint32_t pixelH, double dt);
-#endif
-
-#if !defined(TETRIS_USE_LIBPURIST) || defined(__APPLE__)
-    // --- UI-side API (threaded mode: macOS libpurist + the legacy modes) ----
+#ifdef __APPLE__
+    // --- UI-side API (threaded mode: macOS) ----------------------------------
     // Update the target pixel size (non-blocking, threaded mode). If it
     // changed, the game thread is woken so it resizes the renderer + renders
     // the new size on its next iteration.
@@ -192,23 +146,17 @@ public:
     bool done() const;
     bool loopDone() const;
     void uiShutdownRequested();
-#endif  // !TETRIS_USE_LIBPURIST || __APPLE__
+#endif  // __APPLE__
 
 private:
-#ifndef TETRIS_USE_LIBPURIST
-    // Renderer init + env hooks (the libgamewindow modes' entry point; the
-    // libpurist mode does both from chooseMode()). Returns false when the
-    // renderer cannot start.
-    bool start(const UiWindow* win);
-#endif
     // The env hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT / TETRIS_KEYLOG /
-    // TETRIS_REPLAY), read once at startup — shared by start() and
-    // chooseMode().
+    // TETRIS_REPLAY), read once at startup — shared by chooseMode() and
+    // run().
     void initEnvHooks();
     // One game iteration (input, update, render, endFrame, hooks). `canvas`
     // is the libpurist overlay's scene canvas (non-null on Linux/Windows;
-    // the macOS threaded mode and the libgamewindow modes render through
-    // their own per-frame surface, canvas == nullptr).
+    // the macOS threaded mode renders through the Metal overlay's per-frame
+    // drawable, canvas == nullptr).
     void doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
                  SkCanvas* canvas = nullptr);
 
@@ -247,17 +195,15 @@ private:
     // gravity update for that frame (freezes the game while the canvas resizes).
     std::atomic<bool> m_syncResize{false};
 
-#ifdef TETRIS_USE_LIBPURIST
     // The running libpurist Platform (owned by main()): drawIntoSurface stops
     // its event loop when the game ends (smoke test finished / quit key).
     // Weak — main() holds the only strong reference.
     std::weak_ptr<purist::Platform> m_platform;
     // Steady-clock timestamp (ns) of the previous frame — the frame dt source
-    // (libgamewindow parity: the first frame's dt is 0).
+    // (the first frame's dt is 0).
     uint64_t m_lastFrameNs = 0;
-#endif
 
-    // Frame hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT), set in start() /
+    // Frame hooks (TETRIS_SMOKE_TEST / TETRIS_SCREENSHOT), set in
     // initEnvHooks().
     int m_smokeFrames = 0;
     int m_shotFrame = 0;

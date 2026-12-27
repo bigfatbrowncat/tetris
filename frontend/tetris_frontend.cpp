@@ -1,13 +1,10 @@
 // TetrisFrontend implementation: game loop over TetrisBackend + Renderer.
-// Linux/Windows (TETRIS_USE_LIBPURIST): the frontend IS the libpurist
-// contents handler — chooseMode() inits the renderer, drawIntoSurface()
-// runs one game iteration per frame inside the display backend's frame
-// callback (the scene canvas comes from the Skia overlay). macOS
-// (TETRIS_USE_LIBPURIST + __APPLE__): threaded mode — run(overlay) drives
-// the loop on the game thread; the Renderer drives the libpurist Metal
-// overlay (see frontend/renderer.h). Legacy (!TETRIS_USE_LIBPURIST): the
-// Renderer drives the libgamewindow platform renderer
-// (gamewindow::createRenderer, see frontend/renderer.h).
+// Two modes: Linux/Windows — the frontend IS the libpurist contents
+// handler (chooseMode() inits the renderer, drawIntoSurface() runs one
+// game iteration per frame inside the display backend's frame callback;
+// the scene canvas comes from the Skia overlay). macOS — threaded mode:
+// run(overlay) drives the loop on the game thread; the Renderer drives
+// the libpurist Metal overlay (see frontend/renderer.h).
 #include "tetris_frontend.h"
 
 #include "renderer.h"
@@ -28,10 +25,9 @@ void TetrisFrontend::pushKey(TetrisBackend::Key k, bool down) {
     m_keys.push_back({k, down});
 }
 
-#if !defined(TETRIS_USE_LIBPURIST) || defined(__APPLE__)
-// The UI-side API (the threaded mode: macOS libpurist + the legacy modes —
-// see the header). The macOS libpurist mode uses it from the WindowCocoa
-// backend's onFrameSync hook (the synchronous-resize repaint); Linux/Windows
+#ifdef __APPLE__
+// The UI-side API (threaded mode: macOS). The WindowCocoa backend's
+// onFrameSync hook drives the synchronous-resize repaint; Linux/Windows
 // pull the size from the display backend per frame and never call these.
 void TetrisFrontend::setWindowSize(uint32_t w, uint32_t h) {
     const uint32_t oldW = m_pxW.load();
@@ -101,9 +97,9 @@ void TetrisFrontend::uiShutdownRequested() {
     }
     m_shutdownCv.notify_one();
 }
-#endif  // !TETRIS_USE_LIBPURIST || __APPLE__
+#endif  // __APPLE__
 
-// The env hooks, read once at startup (shared by start() and chooseMode()):
+// The env hooks, read once at startup (shared by chooseMode() and run()):
 //   TETRIS_SMOKE_TEST      — run exactly N frames, then stop
 //   TETRIS_SCREENSHOT(_PATH) — save a BMP at frame N (default: near the end)
 //   TETRIS_KEYLOG          — record every key/game event (write)
@@ -148,15 +144,6 @@ void TetrisFrontend::initEnvHooks() {
     }
 }
 
-#ifndef TETRIS_USE_LIBPURIST
-bool TetrisFrontend::start(const UiWindow* win) {
-    if (m_initDone) return true;
-    if (!m_renderer->init(win)) return false;
-    m_initDone = true;
-    initEnvHooks();
-    return true;
-}
-#else
 // The window-size mode proposed by chooseMode(): a plain (width, height)
 // pair. The WindowGTK4 backend reads getWidth()/getHeight() to size the
 // window before mapping it (the refresh rate is the compositor's frame
@@ -212,7 +199,7 @@ void TetrisFrontend::drawIntoSurface(
     (void)display; (void)skiaOverlay; (void)refreshed;
     if (!m_initDone) return;
 
-    // Frame dt (libgamewindow parity): steady-clock deltas between the
+    // Frame dt: steady-clock deltas between the
     // backend's frame callbacks; the first frame's dt is 0.
     using clock = std::chrono::steady_clock;
     const int64_t nowNs =
@@ -315,7 +302,6 @@ void TetrisFrontend::onFrameSync(uint32_t w, uint32_t h) {
     repaintSynchronous(w, h);
 }
 #endif  // __APPLE__
-#endif  // TETRIS_USE_LIBPURIST
 
 void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
                              SkCanvas* canvas) {
@@ -372,16 +358,15 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
     }
     m_prev = s;
     m_havePrev = true;
-#if defined(TETRIS_USE_LIBPURIST) && !defined(__APPLE__)
+#ifndef __APPLE__
     // The libpurist mode (Linux/Windows) draws into the overlay's scene
     // canvas (handed in by the display backend's frame callback); the
     // overlay re-creates it on resize, so there is nothing to resize here.
     m_renderer->renderScene(s, pixelW, pixelH, canvas);
 #else
-    // macOS (libpurist, threaded): render() drives the Metal overlay's
-    // per-frame drawable (resize -> prepareView -> the drawable's surface;
-    // canvas == nullptr). Legacy (libgamewindow): render() drives the
-    // platform renderer's surface.
+    // macOS (threaded): render() drives the Metal overlay's per-frame
+    // drawable (resize -> prepareView -> the drawable's surface;
+    // canvas == nullptr).
     m_renderer->render(s, pixelW, pixelH);
 #endif
     m_renderer->endFrame();
@@ -407,70 +392,6 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
 
     if (m_smokeFrames > 0 && --m_smokeFrames == 0) m_stop.store(true);
 }
-
-#ifndef TETRIS_USE_LIBPURIST
-void TetrisFrontend::run(const UiWindow* win) {
-    if (!start(win)) {
-        m_loopDone.store(true);
-        m_done.store(true);
-        return;
-    }
-
-    using clock = std::chrono::steady_clock;
-    auto now = clock::now();
-
-    // Stops on requestStop() (UI close button) or the backend's Quit key.
-    while (!m_stop.load() && !m_backend.quitRequested()) {
-        auto t = clock::now();
-        const double dt = std::chrono::duration<double>(t - now).count();
-        now = t;
-
-        doFrame(m_pxW.load(), m_pxH.load(), dt);
-
-        // Pace the loop to ~60 fps, but wake immediately on a resize so the
-        // canvas keeps up with the window (see m_resizePending / m_frameCv).
-        {
-            std::unique_lock<std::mutex> lock(m_frameMutex);
-            m_frameCv.wait_for(lock, std::chrono::milliseconds(16),
-                               [this] { return m_resizePending.load(); });
-            m_resizePending.store(false);
-        }
-    }
-
-    m_backend.saveHighScore();
-    m_loopDone.store(true);
-    // Wake any UI thread parked in repaintSynchronous() (a resize racing the
-    // shutdown); its predicate now sees m_loopDone.
-    m_repaintCv.notify_all();
-    {
-        std::unique_lock<std::mutex> lock(m_shutdownMutex);
-        m_shutdownCv.wait(lock, [this] { return m_uiShutdown; });
-    }
-    // The renderer teardown releases its GPU resources and drains any
-    // outstanding GPU work; after this returns nothing of the renderer is
-    // left running.
-    m_renderer->shutdown();
-    m_done.store(true);
-}
-
-// --- callback mode (Windows composition window) ------------------------------
-
-bool TetrisFrontend::init(const UiWindow* win) {
-    return start(win);
-}
-
-void TetrisFrontend::frame(uint32_t pixelW, uint32_t pixelH, double dt) {
-    if (!m_initDone) return;
-    if (m_stop.load() || m_backend.quitRequested()) {
-        m_loopDone.store(true);
-        return;
-    }
-    doFrame(pixelW, pixelH, dt);
-    if (m_stop.load() || m_backend.quitRequested()) {
-        m_loopDone.store(true);
-    }
-}
-#endif  // !TETRIS_USE_LIBPURIST
 
 // Shared by all modes: tear everything down (save the high score, release the
 // renderer's GPU resources). On libpurist main() calls this right after

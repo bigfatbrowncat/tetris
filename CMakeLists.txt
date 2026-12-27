@@ -12,14 +12,13 @@
 #  ---------------------------------------------------------------------------
 #  The project is split in two parts:
 #
-#    libgamewindow/  the cross-platform UI static library (libgamewindow.a):
-#                    the platform-neutral window/input C API (ui/window.h),
-#                    the per-OS window implementations
-#                    (platform/{cocoa,gtk,win32}/window.*), the per-OS Skia
-#                    initialization + presentation hooks
-#                    (platform/{cocoa,gtk,win32}/renderer.*), and the
-#                    prebuilt Skia (third-party/skia-world — see its
-#                    CMakeLists.txt for the SKIA_OUT_DIR build notes).
+#    libpurist/      the cross-platform UI library: the platform-neutral
+#                    window/input API, the per-OS window implementations
+#                    (WindowGTK4 on Linux, WindowWin32 on Windows, WindowCocoa
+#                    on macOS) and the per-OS Skia overlays (Vulkan on Linux,
+#                    ANGLE-over-D3D11 on Windows, Metal on macOS); the
+#                    prebuilt Skia lives in its third-party/skia-world (see
+#                    its CMakeLists.txt for the SKIA_OUT_DIR build notes).
 #    the repo root   the Tetris game itself:
 #      backend/      game logic, no UI / no OS          -> libtetrisback.a
 #      frontend/     common (platform-agnostic) Skia scene renderer (the
@@ -105,7 +104,7 @@ if(WIN32)
     # extra_cflags=["/MTd"] for the debug config). The app must match per
     # configuration or the link fails with LNK2038 (RuntimeLibrary mismatch):
     # /MTd for Debug, /MT otherwise — which is what this per-config setting
-    # does (libgamewindow links the matching Skia libs the same way).
+    # does (libpurist's Skia overlay links the matching Skia libs the same way).
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
@@ -136,24 +135,22 @@ if(UNIX AND NOT APPLE)
     set(PURIST_SKIA_BACKEND "vulkan" CACHE STRING "")
     add_subdirectory(libpurist)
     set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
-    set(TETRIS_USE_LIBPURIST ON)
 elseif(WIN32)
     set(PURIST_DISPLAY_PLATFORM "WindowWin32" CACHE STRING "")
     set(PURIST_GRAPHICS_BACKEND "D3D11" CACHE STRING "")
     set(PURIST_SKIA_BACKEND "angle-dx11" CACHE STRING "")
     add_subdirectory(libpurist)
     set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
-    set(TETRIS_USE_LIBPURIST ON)
 elseif(APPLE)
     set(PURIST_DISPLAY_PLATFORM "WindowCocoa" CACHE STRING "")
     set(PURIST_GRAPHICS_BACKEND "Metal" CACHE STRING "")
     set(PURIST_SKIA_BACKEND "metal" CACHE STRING "")
     add_subdirectory(libpurist)
     set(TETRIS_UI_LIBS purist_graphics_skia purist_platform purist_input)
-    set(TETRIS_USE_LIBPURIST ON)
 else()
-    add_subdirectory(libgamewindow)
-    set(TETRIS_UI_LIBS gamewindow)
+    message(FATAL_ERROR
+        "Tetris builds only on Linux, Windows and macOS (the libpurist "
+        "display backends); this platform has no backend")
 endif()
 
 # ----------------------------------------------------------------------------
@@ -177,15 +174,12 @@ add_library(tetrisfront STATIC
 target_include_directories(tetrisfront PUBLIC
     ${PROJECT_SOURCE_DIR}/frontend # font.h, renderer.h
     ${PROJECT_SOURCE_DIR}/backend) # tetris_backend.h
-if(TETRIS_USE_LIBPURIST)
-    # The frontend IS the libpurist contents handler (TetrisFrontend): the
-    # Skia handler headers come in through tetris_frontend.h.
-    target_compile_definitions(tetrisfront PUBLIC TETRIS_USE_LIBPURIST=1)
-    # SkiaOverlay.h includes <Resource.h> from the embed-resource dir
-    # (libpurist adds it directory-scoped; outer targets need it explicitly).
-    target_include_directories(tetrisfront PUBLIC
-        ${PROJECT_SOURCE_DIR}/libpurist/third-party/embed-resource)
-endif()
+# The frontend IS the libpurist contents handler (TetrisFrontend): the
+# Skia handler headers come in through tetris_frontend.h.
+# SkiaOverlay.h includes <Resource.h> from the embed-resource dir
+# (libpurist adds it directory-scoped; outer targets need it explicitly).
+target_include_directories(tetrisfront PUBLIC
+    ${PROJECT_SOURCE_DIR}/libpurist/third-party/embed-resource)
 target_link_libraries(tetrisfront PUBLIC
     tetrisback
     ${TETRIS_UI_LIBS})
