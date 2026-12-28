@@ -558,11 +558,15 @@ bool Renderer::renderScene(const TetrisBackend::Snapshot& s, uint32_t pw,
     canvas->drawColor(SkColorSetARGB(0xFF, 0x10, 0x10, 0x18), SkBlendMode::kSrc);
 
     // World CTM: the window center maps to world (13,13) with min(pw,ph)/26
-    // px per world unit, and world y grows up (hence the -scale on y). This
-    // is the Skia equivalent of the old ortho projection.
+    // px per world unit. World y grows up while Skia's canvas y grows down,
+    // so this maps the scene into the canvas vertically mirrored: the game
+    // hands libpurist its raw world orientation, and the mirror compensation
+    // is owned by libpurist (DisplayContentsHandlerForSkia::drawIntoBuffer),
+    // which orients the canvas per presentation platform. This is the Skia
+    // equivalent of the old ortho projection.
     SkMatrix world;
     world.setTranslate((float)pw * 0.5f, (float)ph * 0.5f);
-    world.preScale(scale, -scale);
+    world.preScale(scale, scale);
     world.preTranslate(-13.0f, -13.0f);
     canvas->save();
     canvas->concat(world);
