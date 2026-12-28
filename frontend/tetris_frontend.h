@@ -165,7 +165,7 @@ private:
     bool m_initDone = false;
 
     std::mutex m_keysMutex;
-    struct KeyEvent { TetrisBackend::Key key; bool down; };
+    struct KeyEvent { TetrisBackend::Key key; bool down; uint64_t t_ns; };
     std::deque<KeyEvent> m_keys;
     std::atomic<uint32_t> m_pxW{640}, m_pxH{640};
     std::atomic<bool> m_stop{false};

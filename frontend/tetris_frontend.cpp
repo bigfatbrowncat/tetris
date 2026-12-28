@@ -21,8 +21,14 @@ TetrisFrontend::TetrisFrontend() : m_renderer(std::make_unique<Renderer>()) {}
 TetrisFrontend::~TetrisFrontend() {}
 
 void TetrisFrontend::pushKey(TetrisBackend::Key k, bool down) {
+    // [T-game] trace: stamp the key the instant it enters the queue (the
+    // display backend's thread calls this synchronously from the key handler);
+    // doFrame() reports the queue age when the game logic drains it.
+    const uint64_t now =
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
     std::lock_guard<std::mutex> lock(m_keysMutex);
-    m_keys.push_back({k, down});
+    m_keys.push_back({k, down, now});
 }
 
 #ifdef __APPLE__
@@ -229,6 +235,17 @@ void TetrisFrontend::drawIntoSurface(
         m_initDone = true;
     }
 
+    // One-shot diagnostic: the first frame reaching the game loop. A run
+    // that never prints this line never got a frame callback from the
+    // display backend at all (window unmapped / frame clock starved): the
+    // event loop alone keeps polling forever, and frame-driven hooks (the
+    // smoke test's frame counter lives in doFrame()) never fire.
+    static bool firstFrameLogged = false;
+    if (!firstFrameLogged) {
+        firstFrameLogged = true;
+        fprintf(stderr, "[tetris] first frame drawn (%dx%d)\n", pixelW, pixelH);
+    }
+
     // Frame dt: steady-clock deltas between the
     // backend's frame callbacks; the first frame's dt is 0.
     using clock = std::chrono::steady_clock;
@@ -350,6 +367,21 @@ void TetrisFrontend::doFrame(uint32_t pixelW, uint32_t pixelH, double dt,
     // Input: drain the key state changes pushed by the UI thread.
     {
         std::lock_guard<std::mutex> lock(m_keysMutex);
+        /* [T-game] trace: the age of the drained keys = the real input ->
+         * game-logic latency (pushKey stamp -> this drain).  On KMS this is
+         * bracketed by the [T-in] kernel-lag line (input arrival) and the
+         * [T-flip] scanout lines (update -> screen); a large age here means
+         * the key waited in the queue for the next frame's draw. */
+        if (!m_keys.empty()) {
+            const uint64_t now =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+            const double oldest = (double)(now - m_keys.front().t_ns) / 1e6;
+            const double newest = (double)(now - m_keys.back().t_ns) / 1e6;
+            ::printf("[T-game] drain %zu key(s) frame=%d: oldest %.2f ms, newest %.2f ms\n",
+                     m_keys.size(), m_frameNo, oldest, newest);
+            ::fflush(stdout);
+        }
         while (!m_keys.empty()) {
             const KeyEvent e = m_keys.front();
             m_keys.pop_front();
