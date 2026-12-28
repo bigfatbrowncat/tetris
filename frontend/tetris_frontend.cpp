@@ -178,13 +178,32 @@ std::shared_ptr<purist::graphics::Mode> TetrisFrontend::chooseMode(
     }
 
     // Initialize the renderer on the overlay's GrDirectContext BEFORE the
-    // window is created (the Vulkan stack is up at this point; the overlay is
-    // owned by the contents-handler adapter — the renderer keeps a reference).
-    if (!m_renderer->init(std::move(skiaOverlay))) {
+    // window is created (the overlay is owned by the contents-handler
+    // adapter — the renderer keeps a reference). Every overlay other than
+    // the EGL one has its context ready here: the Vulkan overlay builds its
+    // stack in its constructor, the ANGLE overlay's context comes up through
+    // setNativeGraphicsContext (WindowWin32 runs that before negotiateMode),
+    // and the Metal overlay never reaches this call (the macOS threaded mode
+    // inits the renderer on the game thread, in run()). The Raster overlay
+    // has no context at all — Renderer::init fails on it, exactly as before
+    // (raster is not a tetris configuration).
+    // EXCEPTION — the EGL overlay (BareKMSDRM): GrDirectContexts::MakeGL
+    // queries the GL driver (glGetString & co), so the context can only be
+    // built once the framebuffer's EGL context is current — which is AFTER
+    // chooseMode() (the EGL targets do not exist yet). That overlay creates
+    // its context lazily in updateBuffer(); for it the renderer init is
+    // deferred to the first drawIntoSurface() (which runs right after
+    // updateBuffer() has made the context current).
+    // (asEGLOverlay() is the type test; the context check goes through the
+    // base pointer — SkiaEGLOverlay.h is a private header of the skia lib.)
+    if (skiaOverlay && skiaOverlay->asEGLOverlay() && !skiaOverlay->getSkiaContext()) {
+        m_initDone = false;  // deferred: drawIntoSurface() inits the renderer
+    } else if (!m_renderer->init(std::move(skiaOverlay))) {
         fprintf(stderr, "[tetris] renderer init failed\n");
         return nullptr;  // the backend turns this into a logic_error
+    } else {
+        m_initDone = true;
     }
-    m_initDone = true;
     initEnvHooks();
 
     if (winW && winH) return std::make_shared<TetrisMode>(winW, winH);
@@ -196,8 +215,19 @@ void TetrisFrontend::drawIntoSurface(
     std::shared_ptr<purist::graphics::Display> display,
     std::shared_ptr<pgs::SkiaOverlay> skiaOverlay,
     int pixelW, int pixelH, SkCanvas& canvas, bool refreshed) {
-    (void)display; (void)skiaOverlay; (void)refreshed;
-    if (!m_initDone) return;
+    (void)display; (void)refreshed;
+    if (!m_initDone) {
+        // Deferred renderer init (the EGL/BareKMSDRM overlay): updateBuffer()
+        // has just created the GrDirectContext on this frame's now-current
+        // EGL context — build the textures on it now (one time). A failure
+        // stops the event loop (same contract as chooseMode's nullptr).
+        if (!m_renderer->init(skiaOverlay)) {
+            fprintf(stderr, "[tetris] renderer init failed (deferred)\n");
+            if (auto plat = m_platform.lock()) plat->stop();
+            return;
+        }
+        m_initDone = true;
+    }
 
     // Frame dt: steady-clock deltas between the
     // backend's frame callbacks; the first frame's dt is 0.

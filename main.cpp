@@ -14,10 +14,11 @@
 //  inside the backend's frame callback through the frontend's
 //  drawIntoSurface(), like the GTK4 path), the frame is an ANGLE-over-D3D11
 //  scene texture blitted to the composition swap chain (libpurist's
-//  graphics_skia). This file wires the keyboard (Win32 VK codes -> backend
-//  keys, through libpurist's KeyboardHandler exactly like the GTK4 path
-//  does with GDK keysyms) and tears everything down after the event loop
-//  returns.
+//  graphics_skia). This file wires the keyboard (the Win32 VK codes are
+//  translated to xkb keysyms by the backend's VkKeysymTable.h, then mapped to
+//  backend keys through libpurist's KeyboardHandler — the same keysym code
+//  space the GTK4 path delivers) and tears everything down after the event
+//  loop returns.
 //
 //  macOS (libpurist): the window + event pump is libpurist's WindowCocoa
 //  display backend (an NSWindow with a CAMetalLayer content view); the game
@@ -26,8 +27,10 @@
 //  draws into the per-frame drawables), the main thread pumps the Cocoa
 //  event loop and drives the synchronous-resize handshake (the backend's
 //  onFrameSync hook -> the frontend's repaintSynchronous). This file wires
-//  the keyboard (kVK_* hardware key codes -> backend keys, through
-//  libpurist's KeyboardHandler exactly like the other platforms do) and
+//  the keyboard (the kVK_* hardware codes are translated to xkb keysyms by
+//  the backend's KVKKeysymTable.h, then mapped to backend keys through
+//  libpurist's KeyboardHandler — the same keysym code space the other
+//  platforms deliver) and
 //  stops + joins the game thread after the event loop returns.
 //
 //  Game logic is the backend (libtetrisback); the Skia game loop and the
@@ -55,6 +58,7 @@
 
 #include <purist/Platform.h>
 #include <purist/graphics/VisualProvider.h>
+#include <purist/input/InputProvider.h>
 #include <purist/input/KeyboardHandler.h>
 
 #include <cstdio>
@@ -70,14 +74,15 @@ namespace pi  = purist::input;
 namespace pgs = purist::graphics::skia;
 
 // Keyboard: the display backend forwards the window's key events to the
-// KeyboardHandler. The WindowGTK4 backend delivers layoutCode = the xkb
-// keysym; the WindowWin32 backend delivers layoutCode = the Win32 VK code
-// (rawCode = the hardware scan code); the WindowCocoa backend delivers
-// layoutCode = rawCode = the kVK_* hardware key code. All backends
-// deduplicate the system's key auto-repeat (repeat == true on the re-fires
-// of a held key) and flush the held keys when the window loses focus. Map
-// the codes to backend keys and push them into the frontend (the literal
-// values are the xkb keysym codes, the VK codes and the kVK_* codes — no
+// KeyboardHandler. Every backend delivers layoutCode = an xkb keysym — the
+// UNIFIED key-delivery code space: WindowGTK4 and the BareKMSDRM evdev path
+// translate via xkbcommon (xkb_state_key_get_one_sym / GDK keyval), WindowWin32
+// via its VK->keysym table (VkKeysymTable.h), WindowCocoa via its kVK->keysym
+// table (KVKKeysymTable.h). rawCode is the hardware code (the evdev code / the
+// Win32 scan code / the kVK code). All backends deduplicate the system's key
+// auto-repeat (repeat == true on the re-fires of a held key) and flush the held
+// keys when the window loses focus. Map the keysyms to backend keys and push
+// them into the frontend (the literal values are the xkb keysym codes — no
 // GTK/D3D/Cocoa includes needed here).
 class TetrisKeyboard : public pi::KeyboardHandler {
 public:
@@ -99,8 +104,9 @@ public:
 
 private:
     static TetrisBackend::Key mapKey(pi::LayoutCode layoutCode) {
+        // One switch over the unified xkb-keysym code space every backend
+        // delivers (see the comment above the class).
         switch (layoutCode) {
-            // --- WindowGTK4 (xkb keysyms) ---
             case 0xff51: case 0x61: return TetrisBackend::Key::Left;   // Left, a
             case 0xff53: case 0x64: return TetrisBackend::Key::Right;  // Right, d
             case 0xff54: case 0x73: return TetrisBackend::Key::Down;   // Down, s
@@ -111,34 +117,6 @@ private:
             case 0x70: return TetrisBackend::Key::Pause;               // p
             case 0x72: return TetrisBackend::Key::Restart;             // r
             case 0x71: case 0xff1b: return TetrisBackend::Key::Quit;   // q, Escape
-            // --- WindowWin32 (VK codes; the letter codes are the uppercase
-            // VK codes, so they never collide with the xkb lowercase ones
-            // above — and 0x20 (space) is shared, HardDrop on both) ---
-            case 0x25: case 0x41: return TetrisBackend::Key::Left;     // VK_LEFT, A
-            case 0x27: case 0x44: return TetrisBackend::Key::Right;    // VK_RIGHT, D
-            case 0x28: case 0x53: return TetrisBackend::Key::Down;     // VK_DOWN, S
-            case 0x26: case 0x57: case 0x58:
-                return TetrisBackend::Key::RotateCW;                   // VK_UP, W, X
-            case 0x5a: return TetrisBackend::Key::RotateCCW;           // Z
-            case 0x50: return TetrisBackend::Key::Pause;               // P
-            case 0x52: return TetrisBackend::Key::Restart;             // R
-            case 0x51: case 0x1b: return TetrisBackend::Key::Quit;     // Q, VK_ESCAPE
-            // --- WindowCocoa (kVK_* hardware key codes; the layoutCode ==
-            // the rawCode == the kVK_* value — the same "one code space"
-            // choice WindowWin32 makes. The values live in 0..53 + 123..126
-            // and duplicate none of the labels above: the xkb ones are
-            // 0x20, 0x61..0x7a, 0xff1b, 0xff51..0xff54 and the VK ones
-            // 0x1b, 0x25..0x28, 0x41..0x5a) ---
-            case 0x7b: case 0x00: return TetrisBackend::Key::Left;     // kVK_LeftArrow, A
-            case 0x7c: case 0x02: return TetrisBackend::Key::Right;    // kVK_RightArrow, D
-            case 0x7d: case 0x01: return TetrisBackend::Key::Down;     // kVK_DownArrow, S
-            case 0x7e: case 0x0d: case 0x07:
-                return TetrisBackend::Key::RotateCW;                   // kVK_UpArrow, W, X
-            case 0x06: return TetrisBackend::Key::RotateCCW;           // Z
-            case 0x31: return TetrisBackend::Key::HardDrop;            // space
-            case 0x23: return TetrisBackend::Key::Pause;               // P
-            case 0x0f: return TetrisBackend::Key::Restart;             // R
-            case 0x0c: case 0x35: return TetrisBackend::Key::Quit;     // Q, Esc
             default:   return TetrisBackend::Key::None;
         }
     }
@@ -227,7 +205,18 @@ int main() {
             keyboard);
 
         frontend->setPlatform(purist);
-        purist->run({ provider });
+        // BareKMSDRM: the KMS card backend has no window system to hook into
+        // (it ignores the keyboard handler passed to createVisualProvider),
+        // so the keyboard comes from libpurist's evdev input provider — a
+        // second device provider watching /dev/input/event* (xkbcommon turns
+        // the scancodes into keysyms, exactly the code space the GTK4 backend
+        // delivers). On WindowGTK4 GDK already feeds the handler: a second
+        // provider would double every key, so only KMS gets one (the
+        // blinking_screen example's wiring).
+        if (purist->getDisplayPlatform() == pg::DisplayPlatform::BareKMSDRM)
+            purist->run({ pi::createInputProvider(keyboard), provider });
+        else
+            purist->run({ provider });
 
         // The event loop ended (smoke test / quit key / window close): tear
         // the renderer + GPU down NOW, while the libpurist stack (Vulkan
