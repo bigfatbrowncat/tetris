@@ -190,8 +190,30 @@ target_link_libraries(tetrisfront PUBLIC
 #
 #  A plain one-way dependency: tetrisfront uses the UI library's window /
 #  frame APIs; the UI library knows nothing about the game.
+#
+#  CONTROLLER_LAYOUT selects the input mapping compiled into main.cpp:
+#    "keyboard"       (default) xkb keysyms — arrows/WASD on every windowed
+#                     platform (the unified keysym code space all backends
+#                     deliver);
+#    "rg353m_gamepad" raw evdev codes of the Anbernic RG353M on-board
+#                     gamepad (frontend/controller_rg353m.h: d-pad moves,
+#                     X hard-drops, A/B rotate, Start pause, Select
+#                     restart; the device shell catches the power button
+#                     itself).
 # ----------------------------------------------------------------------------
+set(CONTROLLER_LAYOUT "keyboard" CACHE STRING
+    "Input mapping for the tetris executable: keyboard | rg353m_gamepad")
+set_property(CACHE CONTROLLER_LAYOUT PROPERTY STRINGS
+    "keyboard" "rg353m_gamepad")
+if(NOT CONTROLLER_LAYOUT MATCHES "^(keyboard|rg353m_gamepad)$")
+    message(FATAL_ERROR
+        "CONTROLLER_LAYOUT must be 'keyboard' or 'rg353m_gamepad', got "
+        "'${CONTROLLER_LAYOUT}'")
+endif()
+
 add_executable(tetris main.cpp)
+target_compile_definitions(tetris PRIVATE
+    TETRIS_CONTROLLER_LAYOUT_${CONTROLLER_LAYOUT})
 target_link_libraries(tetris PRIVATE
     tetrisfront
     ${TETRIS_UI_LIBS})
