@@ -15,6 +15,17 @@
 #include <memory>
 #include <thread>
 
+#ifdef __APPLE__
+#include <atomic>
+// The full-screen transition phase (0 none, 1 entering, 2 exiting), defined
+// at global scope in WindowCocoa.mm and extern-declared by SkiaMetalOverlay.mm.
+// During a transition the frame's present is UNTIED from the CATransaction and
+// runs on the GAME thread (SkiaMetalOverlay::presentFrame), so the UI thread has
+// nothing to present and must not block in the repaint handshake — keeping the
+// run loop free to drive the window-frame animation and the space switch.
+extern std::atomic<int> g_fsPhase;
+#endif
+
 namespace tetris::frontend {
 
 TetrisFrontend::TetrisFrontend() : m_renderer(std::make_unique<Renderer>()) {}
@@ -49,16 +60,33 @@ void TetrisFrontend::setWindowSize(uint32_t w, uint32_t h) {
 }
 
 void TetrisFrontend::repaintSynchronous(uint32_t w, uint32_t h) {
+    // Keep the render size in lockstep with the window's CURRENT size even when
+    // no signal is due: m_pxW is ONLY written here (setWindowSize is dead),
+    // so a transient size would otherwise stick — AppKit pre-sizes the window to
+    // the full-screen frame for one pump before the enter animation starts,
+    // signaling px=3600x2260; when the size returns to 1280x1280 this call
+    // early-returns (already at that size) and the free-running loop would keep
+    // rendering the STALE 3600x2260 until the next real resize signal.
+    m_pxW.store(w);
+    m_pxH.store(h);
     // No-op if the buffer is already at this size (the UI loop calls this every
     // frame; only an actual resize does work).
     if (w == m_lastRenderedW.load() && h == m_lastRenderedH.load()) return;
-    m_pxW.store(w);
-    m_pxH.store(h);
     // Wake the game thread so it renders this size right now.
     // m_syncResize freezes the game (no gravity) for this repaint frame.
     m_syncResize.store(true);
     m_resizePending.store(true);
     m_frameCv.notify_all();
+    // Full-screen transition: the game thread presents the frame DIRECTLY
+    // (the present is untied from the CATransaction — see the g_fsPhase note
+    // above and SkiaMetalOverlay::presentFrame), so there is nothing for the
+    // UI thread to present here. Returning without the uiPresentFrame()/
+    // bookkeeping waits keeps the main run loop unblocked: it keeps committing
+    // the window-frame animation and delivering the space-switch notifications
+    // at full rate instead of stalling behind the handshake. The next pump
+    // re-signals if the animating size moved again (m_lastRendered lags by one
+    // frame, which only causes a harmless re-signal).
+    if (g_fsPhase.load() != 0) return;
     // Present the new-size frame FROM HERE (the UI thread) — macOS does it
     // inside the resize CATransaction, so the new content and the window's
     // new bounds commit together (same refresh; a game-thread present would
