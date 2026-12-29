@@ -49,9 +49,9 @@
 //  Device (RG353M, -DTETRIS_DEVICE + the rg353m_gamepad layout):
 //    D-pad left/right : move
 //    D-pad down       : soft drop
-//    X                : hard drop
-//    A                : rotate clockwise
-//    B                : rotate counter-clockwise
+//    X                : rotate clockwise
+//    Y                : rotate counter-clockwise
+//    B                : hard drop
 //    START            : pause
 //    SELECT           : restart
 //    POWER            : quit (main returns 0; init powers the device off)

@@ -12,16 +12,16 @@
 //    D-Pad Left  (BTN_DPAD_LEFT,  546) -> move left
 //    D-Pad Right (BTN_DPAD_RIGHT, 547) -> move right
 //    D-Pad Down  (BTN_DPAD_DOWN,  545) -> soft drop
-//    X           (BTN_X,          307) -> hard drop
-//    A  (BTN_B,  305)               -> rotate clockwise
-//    B  (BTN_A,  304)               -> rotate counter-clockwise
+//    X           (BTN_X,          307) -> rotate clockwise
+//    Y           (BTN_Y,          308) -> rotate counter-clockwise
+//    B           (BTN_A,          304) -> hard drop
 //    Start (BTN_START, 315)         -> pause
 //    Select (BTN_SELECT, 314)       -> restart
 //  The power button (KEY_POWER 116 on a separate evdev device, vendor 0) is
 //  NOT a game key: the shell's keyboard handler catches it and requests the
 //  platform stop (exit 0 -> init powers the device off).  Everything else
 //  the gamepad emits is recognized in the enum below but left unassigned
-//  (Key::None): D-Pad Up, Y, L1/L2, R1/R2, the stick clicks (BTN_THUMBL/R),
+//  (Key::None): D-Pad Up, A, L1/L2, R1/R2, the stick clicks (BTN_THUMBL/R),
 //  F (BTN_MODE) and touch; the volume keys live on yet another device.
 //
 //  Compile-time selected by TETRIS_CONTROLLER_LAYOUT_RG353M_GAMEPAD (see
@@ -61,16 +61,16 @@ enum Rg353mRawCode : std::uint32_t {
 };
 
 // Maps one raw gamepad code to a game key; the recognized-but-unassigned
-// codes (D-Pad Up / Y / L-R / stick clicks / F) and everything foreign
+// codes (D-Pad Up / A / L-R / stick clicks / F) and everything foreign
 // (touch, volume, power) yield Key::None, which callers ignore.
 inline TetrisBackend::Key rg353mGamepadKey(std::uint32_t rawCode) {
     switch (rawCode) {
         case kRg353mLeft:  return TetrisBackend::Key::Left;
         case kRg353mRight: return TetrisBackend::Key::Right;
         case kRg353mDown:  return TetrisBackend::Key::Down;   // soft drop
-        case kRg353mX:     return TetrisBackend::Key::HardDrop;
-        case kRg353mA:     return TetrisBackend::Key::RotateCW;
-        case kRg353mB:     return TetrisBackend::Key::RotateCCW;
+        case kRg353mX:     return TetrisBackend::Key::RotateCW;
+        case kRg353mY:     return TetrisBackend::Key::RotateCCW;
+        case kRg353mB:     return TetrisBackend::Key::HardDrop;
         case kRg353mStart: return TetrisBackend::Key::Pause;
         case kRg353mSelect: return TetrisBackend::Key::Restart;
         default:           return TetrisBackend::Key::None;

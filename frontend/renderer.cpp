@@ -385,6 +385,131 @@ float digitToneCurve(const float* tab, float v) {
     return tab[2 * kDigitToneN - 1];
 }
 
+// ----------------------------------------------------------------------------
+//  Smart zoom for low-resolution screens (the "frame zoom").
+//  ---------------------------------------------------------------------------
+//  The field artwork is placed in two steps:
+//
+//    Step 1 — contain-fit: the artwork is scaled to fit the window and
+//    centered (the historical behaviour). On a landscape window the artwork
+//    exactly fills the window height, so the decorative frame bands (the
+//    strips above and below the playfield "glass") sit flush against the top
+//    and bottom screen edges.
+//
+//    Step 2 — the frame zoom: on a SHORT window the whole picture is zoomed
+//    in additionally, so the playfield (and with it the blocks) grows at the
+//    expense of the frame bands, which are pure decoration. How much is
+//    cropped is a function of the window height alone (frameCropFraction
+//    below): nothing at 720px and above, an ever-larger fraction below 720px,
+//    half of each band at 480px (the RG353M's panel height).
+//
+//  The frame bands are NOT hardcoded anywhere: their heights are measured at
+//  runtime from the layout itself (frameBands() — the distance from the top
+//  of the artwork to the top of the glass, and from the bottom of the glass
+//  to the bottom of the artwork), so the zoom keeps its meaning — "crop this
+//  fraction of the decorative frame" — even if the artwork's layout changes.
+// ----------------------------------------------------------------------------
+
+// The artwork's decorative frame bands, in artwork pixels (y down), measured
+// from the layout at runtime: the top band is the distance from the top edge
+// of the artwork to the top of the playfield glass (kGlass.y0), the bottom
+// band from the bottom of the glass to the bottom edge of the artwork
+// (FIELD_H - kGlass.y1). On a landscape window these are exactly the
+// on-screen "top frame height" / "bottom frame height" (screen edge to the
+// top / bottom line of the boxes), scaled by the fit scale. Nothing here is
+// hardcoded: if the artwork's layout ever changes, the bands — and therefore
+// the zoom — follow automatically.
+struct FrameBands { float top, bottom; };
+
+FrameBands frameBands() {
+    return { (float)kGlass.y0, (float)(FIELD_H - kGlass.y1) };
+}
+
+// ----------------------------------------------------------------------------
+//  The frame-zoom interpolation: how much of each decorative frame band (the
+//  strips above and below the playfield glass) is pushed off-screen, as a
+//  fraction of the band's own height, for a given window height.
+//
+//  Why it works like this:
+//    * The bands are pure decoration — everything gameplay-relevant (the
+//      board, the HUD) lives inside or beside the glass. On a tall screen
+//      there is room to show the whole artwork, so nothing is cropped
+//      (factor 0). On a short screen the same artwork would shrink the
+//      playfield to a useless size, so the bands are sacrificed to zoom the
+//      blocks up.
+//    * Policy (piecewise-linear, so the transition has no visible jump):
+//        window height >= 720px -> 0.0   (the full frame stays visible)
+//        window height == 480px -> 0.5   (half of the top band AND half of
+//                                         the bottom band fall off-screen)
+//        in between             -> linear interpolation of the two.
+//    * 0.5 is the ceiling: the crop is always a fraction OF EACH BAND, never
+//      of the whole frame, so the playfield glass stays fully visible at any
+//      crop — at 0.5 each band still shows half of its decoration. Cropping
+//      further would eat into the playfield, which the zoom must never do.
+//    * The heights 720/480 are screen-size policy (the fullscreen reference
+//      and the RG353M panel), NOT artwork geometry; the band heights they
+//      are applied to come from the layout at runtime (frameBands()), so
+//      this function stays valid for any artwork.
+// ----------------------------------------------------------------------------
+float frameCropFraction(float ph) {
+    constexpr float kFullFramePx = 720.0f;  // >= this: no crop at all
+    constexpr float kHalfFramePx = 480.0f;  // <= this: half of each band cropped
+    constexpr float kMaxCrop     = 0.5f;    // never crop more than half a band
+    if (ph >= kFullFramePx) return 0.0f;
+    if (ph <= kHalfFramePx) return kMaxCrop;
+    return kMaxCrop * (kFullFramePx - ph) / (kFullFramePx - kHalfFramePx);
+}
+
+// The artwork's final screen rect: the result of step 1 (contain-fit) + step
+// 2 (the frame zoom). `scale` is the uniform screen-pixels-per-artwork-pixel
+// scale; (left, top) is where artwork pixel (0,0) lands. At crop = 0 this is
+// exactly the plain contain-fit (the historical layout); the zoom only ever
+// grows `scale` and pushes the outer frame rows off-screen.
+struct ArtworkView { float scale, left, top; };
+
+ArtworkView artworkView(uint32_t pw, uint32_t ph) {
+    const float pwf = (float)pw, phf = (float)ph;
+
+    // Step 1 — contain-fit + centered (the historical layout): the artwork
+    // fills the window's larger dimension and is centered in the other.
+    const float imgAspect = (float)FIELD_W / (float)FIELD_H;
+    const float winAspect = pwf / phf;
+    float dw, dh;
+    if (winAspect > imgAspect) { dh = phf; dw = phf * imgAspect; }
+    else                       { dw = pwf; dh = pwf / imgAspect; }
+    const float fit = dw / (float)FIELD_W;  // px per artwork px (== dh/FIELD_H)
+
+    // Step 2 — the frame zoom. The visible artwork rows are the window
+    // [crop*topBand, FIELD_H - crop*bottomBand]: each band loses its own
+    // crop fraction (frameCropFraction), measured in the band's own pixels,
+    // so the glass is never touched whatever the layout is.
+    const FrameBands bands = frameBands();
+    const float crop = frameCropFraction(phf);
+    const float visH = (float)FIELD_H - crop * (bands.top + bands.bottom);
+    // The zoom factor: the screen must now show visH artwork rows over the
+    // window height, so the scale grows by FIELD_H/visH over the fit scale.
+    const float scale = fit * (float)FIELD_H / visH;
+
+    // Horizontal: unchanged — the zoomed artwork stays horizontally centered.
+    const float left = (pwf - (float)FIELD_W * scale) * 0.5f;
+
+    // Vertical: the visible window's CENTER maps to the screen center. The
+    // window center is FIELD_H/2 + crop*(top-bottom)/2: the last term is the
+    // vertical shift that keeps each band cropped by the SAME fraction. The
+    // two bands have different heights (the top one is the shorter one), so
+    // a plain symmetric zoom about the artwork center would push a smaller
+    // fraction of the taller band off-screen; this shift compensates, so
+    // e.g. at crop = 0.5 both bands lose exactly half of their own height.
+    // (In windows MORE PORTRAIT than the artwork the fit is width-limited
+    // and letterboxed — the bands no longer sit at the screen edges, and the
+    // same formula degrades gracefully: the crop relaxes toward zero while
+    // the playfield stays fully visible.)
+    const float winCenter = (float)FIELD_H * 0.5f
+                         + crop * (bands.top - bands.bottom) * 0.5f;
+    const float top = phf * 0.5f - winCenter * scale;
+    return { scale, left, top };
+}
+
 }  // namespace
 
 Renderer::Renderer() {}
@@ -1252,20 +1377,16 @@ Layout Renderer::computeLayout(uint32_t pw, uint32_t ph) const {
         return L;
     }
 
-    // The artwork's screen rect (contain-fit + centered, as drawField).
-    const float imgAspect = (float)fieldW / (float)fieldH;
-    const float winAspect = (float)pw / (float)ph;
-    float dw, dh;
-    if (winAspect > imgAspect) { dh = (float)ph; dw = (float)ph * imgAspect; }
-    else { dw = (float)pw; dh = (float)pw / imgAspect; }
-    const float sx0 = ((float)pw - dw) * 0.5f;
-    const float sy0 = ((float)ph - dh) * 0.5f;
+    // The artwork's screen rect: contain-fit + centered (step 1) plus the
+    // low-res frame zoom (step 2) — artworkView() is the single source of
+    // truth, shared with drawField, so the layout always tracks the artwork.
+    const ArtworkView av = artworkView(pw, ph);
     // An image rect (top-left origin, y down) to a world rect (y up).
     auto mapRect = [&](const ImageRect& r) {
-        const float x0 = wx(sx0 + (float)r.x0 * (dw / (float)FIELD_W));
-        const float x1 = wx(sx0 + (float)r.x1 * (dw / (float)FIELD_W));
-        const float yTop = wy(sy0 + (float)r.y0 * (dh / (float)FIELD_H));
-        const float yBot = wy(sy0 + (float)r.y1 * (dh / (float)FIELD_H));
+        const float x0 = wx(av.left + (float)r.x0 * av.scale);
+        const float x1 = wx(av.left + (float)r.x1 * av.scale);
+        const float yTop = wy(av.top + (float)r.y0 * av.scale);
+        const float yBot = wy(av.top + (float)r.y1 * av.scale);
         return RectF{x0, yBot, x1, yTop};
     };
     L.board = mapRect(kGlass);
@@ -1835,23 +1956,29 @@ void Renderer::spawnSparkleWave(float t, size_t pool) {
     }
 }
 
-// Contain-fit: the image keeps its aspect and touches left+right or
-// top+bottom, centered in the window. The world CTM maps the 26x26 world
-// (center (13,13)) to the window with min(pw,ph)/26 px per world unit, so the
-// image's screen-space half-extents become world half-extents by dividing by
-// that scale.
+// Draws the field artwork at its artworkView() rect — contain-fit + centered
+// (step 1) plus the low-res frame zoom (step 2), the same rect the layout is
+// derived from. The world CTM maps the 26x26 world (center (13,13)) to the
+// window with min(pw,ph)/26 px per world unit, so the rect's screen corners
+// become world corners by dividing the offsets by that scale.
 void Renderer::drawField(std::vector<Quad>& v, uint32_t pw, uint32_t ph) {
-    const float imgAspect = (float)fieldW / (float)fieldH;
-    const float winAspect = (float)pw / (float)ph;
-    float dw, dh;  // image size in window pixels
-    if (winAspect > imgAspect) { dh = (float)ph; dw = (float)ph * imgAspect; }
-    else { dw = (float)pw; dh = (float)pw / imgAspect; }
+    const ArtworkView av = artworkView(pw, ph);
     const float pxPerUnit = (float)(pw < ph ? pw : ph) / 26.0f;
-    const float hw = dw * 0.5f / pxPerUnit, hh = dh * 0.5f / pxPerUnit;
     const float cx = (WORLD_X0 + WORLD_X1) * 0.5f;
     const float cy = (WORLD_Y0 + WORLD_Y1) * 0.5f;
+    // The artwork's screen corners -> world corners. drawQuad mirrors the
+    // image about the quad's center (v = 0 is the texture's top), so the
+    // image's top (artwork row 0, screen y = av.top) lands on the quad's
+    // world-top edge (y1) and its bottom on y0 — the same convention as
+    // before the frame zoom; the zoom only moves/enlarges this rect.
+    const float x0 = cx + (av.left - (float)pw * 0.5f) / pxPerUnit;
+    const float x1 = cx + (av.left + (float)FIELD_W * av.scale
+                            - (float)pw * 0.5f) / pxPerUnit;
+    const float yTop = cy - (av.top - (float)ph * 0.5f) / pxPerUnit;
+    const float yBot = cy - (av.top + (float)FIELD_H * av.scale
+                            - (float)ph * 0.5f) / pxPerUnit;
     const UVRect full{0.0f, 0.0f, 1.0f, 1.0f};
-    addQuad(v, cx - hw, cy - hh, cx + hw, cy + hh, full, 1.0f, 1.0f, 1.0f);
+    addQuad(v, x0, yBot, x1, yTop, full, 1.0f, 1.0f, 1.0f);
 }
 
 }  // namespace tetris::frontend

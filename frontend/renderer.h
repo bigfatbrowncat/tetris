@@ -91,7 +91,8 @@ struct RectF { float x0, y0, x1, y1; };
 // "glass" of field.png, the dark-brick background) and the HUD value slots
 // (the artwork's right-side SCORE / LEVEL / LINES panels and the NEXT
 // preview area). Recomputed every frame from the window size, because the
-// artwork is contain-fit + centered in the window.
+// artwork is contain-fit + centered in the window and additionally frame-
+// zoomed on low-res screens (see artworkView() in renderer.cpp).
 struct Layout {
     RectF board;
     RectF score;
