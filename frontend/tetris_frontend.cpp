@@ -73,8 +73,12 @@ void TetrisFrontend::repaintSynchronous(uint32_t w, uint32_t h) {
     // frame; only an actual resize does work).
     if (w == m_lastRenderedW.load() && h == m_lastRenderedH.load()) return;
     // Wake the game thread so it renders this size right now.
-    // m_syncResize freezes the game (no gravity) for this repaint frame.
-    m_syncResize.store(true);
+    // m_syncResize freezes the game (no gravity) for this repaint frame and
+    // makes the game thread hand its drawable to uiPresentFrame(). Request it
+    // only outside a full-screen transition: during one this function returns
+    // early below, so nobody would take the drawable and the game thread would
+    // block in syncPresent().
+    if (g_fsPhase.load() == 0) m_syncResize.store(true);
     m_resizePending.store(true);
     m_frameCv.notify_all();
     // Full-screen transition: the game thread presents the frame DIRECTLY
