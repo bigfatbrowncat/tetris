@@ -231,6 +231,22 @@ private:
     // SparkleSprite's timeline (frameAt) — this only places the spawn data.
     void spawnSparkleWave(float t, size_t pool);
 
+    // --- the visual piece slide (cosmetic; the model teleports) ---------
+    // Advance the falling piece's slide animation for this frame: classify
+    // the piece's motion against the previous frame's memory (m_prevPiece /
+    // m_prevGrid) — a pure translation (gravity step, horizontal move, soft
+    // drop) starts/rebases m_slide; a lock (the grid changed under a live piece:
+    // gravity lock or hard drop) starts m_lockSlide, the piece that just
+    // locked keeps sliding from its last cells to the landing cells (the
+    // drop distance on the PRE-lock grid); a spawn, a restart, a rotation or
+    // a game over snaps. Leaves the falling piece's current visual offset in
+    // m_slideOffX / m_slideOffY (cells: x right, y up — world axes) for buildScene.
+    void updatePieceSlide(const TetrisBackend::Snapshot& s, float t);
+    // How many rows the piece at `cells` (board coords, y down) drops on
+    // `grid` (row-major H*W, y*W + x) — the landing distance of a lock slide
+    // (the grid is the PRE-lock one: the piece's own cells were empty there).
+    static int dropDistance(const int cells[4][2], const std::vector<int>& grid);
+
     // --- state ---------------------------------------------------------------
     bool ok = false;
 
@@ -322,8 +338,50 @@ private:
     // the gems — the halos themselves live in the glow sprites).
     GlowShape m_glowPiece, m_glowNext;
     // The flicker's time base (set at init; the glow opacity is a function of
-    // the elapsed time — see GlowSprite::frameAt).
+    // the elapsed time — see GlowSprite::frameAt). The slide animations share
+    // the same clock (t = seconds since m_glowStart).
     std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
+
+    // --- the visual piece slide (cosmetic; see updatePieceSlide) --------
+    // One eased slide (ease-in-out, smoothstep) of the falling piece's gems:
+    // the visual offset starts at (fromX, fromY) — CELLS, world axes (x right,
+    // y up) — and eases to 0 (the logical position) over dur seconds (a sixth
+    // of the gravity interval — see slideDuration in renderer.cpp). A slide
+    // that starts while another one runs rebases from the current visual
+    // offset, so chained steps (held-key repeats, fast gravity) glide
+    // continuously instead of snapping back to the start.
+    struct PieceSlide {
+        bool active = false;
+        float fromX = 0.0f, fromY = 0.0f;  // offset at the slide's start (cells)
+        float t0 = 0.0f;                  // start time (s on the glow clock)
+        float dur = 0.0f;                 // duration (s)
+    };
+    PieceSlide m_slide;
+    // The just-locked piece's landing slide (gravity lock / hard drop): the
+    // piece is gone from the snapshot (the grid draws its cells now), but it
+    // keeps drawing as it slides — ease-in-out, the same duration — from its
+    // last cells (board coords, y down) down `dist` rows to the landing.
+    struct LockSlide {
+        bool active = false;
+        int type = 0;
+        int cells[4][2];  // the piece's last board cells (x, y — y down)
+        int dist = 0;     // rows to the landing spot
+        float t0 = 0.0f, dur = 0.0f;
+    };
+    LockSlide m_lockSlide;
+    // The falling piece's current visual offset for this frame (cells, world
+    // axes: x right, y up) — buildScene applies it to the piece's gems, its
+    // glow rect/centers (the sparkles ride along); 0 when nothing slides.
+    float m_slideOffX = 0.0f, m_slideOffY = 0.0f;
+    // The previous frame's memory for the slide detection: the piece's cells
+    // (board coords) + color, the grid (row-major H*W, y*W + x), the score and
+    // whether a piece was alive.
+    bool m_havePrevScene = false;
+    bool m_prevPieceAlive = false;
+    int m_prevPiece[4][2] = {{0, 0}, {0, 0}, {0, 0}, {0, 0}};
+    int m_prevPieceColor = -1;
+    std::vector<int> m_prevGrid;
+    long m_prevScore = 0;
 
     // The world-to-pixel scale of the fullscreen reference (the primary
     // monitor's min dimension / 26), set by rasterizeBricks at init: every

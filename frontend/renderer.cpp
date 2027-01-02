@@ -151,6 +151,29 @@ constexpr float kSparkleLife     = 0.4f;  // s per sparkle
 // smaller).
 constexpr size_t kMaxSparklePoints = 8;
 
+// The falling piece's visual slide (cosmetic — the model teleports the piece):
+// the slide lasts a SIXTH of the gravity interval (the per-row fall time at
+// the level — TetrisBackend::gravityIntervalMs), so the piece slides for 1/6 of
+// the time and rests on its grid spot for the other 5/6 between gravity
+// steps. The floor keeps the slide visible (~1.5 frames) at the fastest levels,
+// where a sixth of the interval would be sub-frame. Easing: ease-in-out
+// (smoothstep) — see easeInOut below.
+constexpr float kSlideFrac = 1.0f / 6.0f;
+constexpr float kSlideMinSec = 0.025f;
+
+// The ease-in-out curve (smoothstep): p clamped to [0,1], eased 3p² - 2p³.
+float easeInOut(float p) {
+    p = std::clamp(p, 0.0f, 1.0f);
+    return p * p * (3.0f - 2.0f * p);
+}
+
+// The slide duration (s) at a level: a sixth of the per-row fall time, floored
+// by kSlideMinSec (see kSlideFrac).
+float slideDuration(int level) {
+    const float rowSec = (float)TetrisBackend::gravityIntervalMs(level) * 0.001f;
+    return std::max(rowSec * kSlideFrac, kSlideMinSec);
+}
+
 // The sparkle effect's randomness (which mask pops under each cube, its
 // mirror).
 std::mt19937& sparkleRng() {
@@ -880,6 +903,161 @@ void Renderer::drawOverlay(std::vector<Node>& v, const Layout& L, const std::str
     drawText(v, cx - (float)sub.size() * 0.5f * cw, cy - ch, sub, kOverlaySub, 0.55f * cw);
 }
 
+// How many rows the piece at `cells` (board coords, y down) drops on `grid`
+// (row-major H*W, y*W + x) — the landing distance of a lock slide. The grid
+// is the PRE-lock one: the piece's own cells were empty there, so the drop
+// matches the backend's move() collision (the board bottom stops it; cells
+// above the board (y < 0) are free space). The minimum over the piece's cells
+// is the distance the whole piece can travel.
+int Renderer::dropDistance(const int cells[4][2], const std::vector<int>& grid) {
+    int dist = H;  // the board height caps any drop
+    for (int i = 0; i < 4; i++) {
+        const int x = cells[i][0], y = cells[i][1];
+        if (x < 0 || x >= W) continue;
+        int d = 0;
+        for (;;) {
+            const int ny = y + d + 1;
+            if (ny >= H) break;
+            if (ny >= 0 && grid[ny * W + x] != EMPTY) break;
+            d++;
+        }
+        dist = std::min(dist, d);
+    }
+    return dist;
+}
+
+// The visual piece slide (cosmetic — the model teleports the piece; see the
+// header). Classify this frame's piece motion against the previous frame's
+// memory and (re)start the slides; leave the falling piece's current visual
+// offset (cells, world axes) in m_slideOffX / m_slideOffY, then remember this
+// frame for the next one's detection.
+void Renderer::updatePieceSlide(const TetrisBackend::Snapshot& s, float t) {
+    m_slideOffX = 0.0f;
+    m_slideOffY = 0.0f;
+
+    const bool alive = s.pieceColor >= 0 && !s.gameOver;
+    bool gridChanged = !m_havePrevScene;
+    if (!gridChanged) {
+        for (int i = 0; i < H * W && !gridChanged; i++)
+            gridChanged = s.grid[i / W][i % W] != m_prevGrid[i];
+    }
+
+    // A board that went from filled to EMPTY is a restart (or a perfect clear —
+    // the landing slide would land on rows that were just cleared anyway):
+    // snap instead of sliding a ghost across the emptied board. Needs the
+    // previous frame's memory (the first frame has none — m_prevGrid is still
+    // empty, and there is no lock to slide into anyway).
+    bool boardEmptied = false;
+    if (gridChanged && m_havePrevScene) {
+        bool wasFilled = false, isFilled = false;
+        for (int i = 0; i < H * W; i++) {
+            if (m_prevGrid[i] != EMPTY) wasFilled = true;
+            if (s.grid[i / W][i % W] != EMPTY) isFilled = true;
+        }
+        boardEmptied = wasFilled && !isFilled;
+    }
+
+    m_lockSlide.active = false;
+    if (gridChanged && alive && m_prevPieceAlive && !boardEmptied &&
+        s.score >= m_prevScore) {
+        // The piece locked this frame (gravity lock or hard drop): the piece
+        // that was on screen last frame keeps sliding from its last cells to
+        // the landing cells (the drop distance on the PRE-lock grid — a
+        // gravity lock that could not move drops 0 rows and does not slide).
+        const int dist = dropDistance(m_prevPiece, m_prevGrid);
+        if (dist > 0) {
+            m_lockSlide.active = true;
+            m_lockSlide.type = m_prevPieceColor;
+            for (int i = 0; i < 4; i++) {
+                m_lockSlide.cells[i][0] = m_prevPiece[i][0];
+                m_lockSlide.cells[i][1] = m_prevPiece[i][1];
+            }
+            m_lockSlide.dist = dist;
+            m_lockSlide.t0 = t;
+            m_lockSlide.dur = slideDuration(s.level);
+        }
+        // The sliding piece locked: its in-flight translation slide ends here
+        // (the landing slide takes over from the logical cells).
+        m_slide.active = false;
+    } else if (alive && m_prevPieceAlive && !gridChanged) {
+        // The piece moved without the grid changing: a PURE translation (all
+        // four cells moved by the same delta — a gravity step, a horizontal
+        // move, a soft drop) slides; a rotation (or a kick) snaps. A frame
+        // where the piece did NOT move leaves a running slide untouched (it
+        // keeps easing toward the logical spot between steps).
+        bool moved = false;
+        for (int i = 0; i < 4; i++) {
+            moved = moved || s.piece[i].x != m_prevPiece[i][0]
+                          || s.piece[i].y != m_prevPiece[i][1];
+        }
+        const int dx = s.piece[0].x - m_prevPiece[0][0];
+        const int dy = s.piece[0].y - m_prevPiece[0][1];
+        bool translated = (dx != 0 || dy != 0);
+        for (int i = 0; translated && i < 4; i++) {
+            translated = (s.piece[i].x - m_prevPiece[i][0] == dx)
+                        && (s.piece[i].y - m_prevPiece[i][1] == dy);
+        }
+        if (!moved) {
+            // Stationary frame: keep the running slide as it is.
+        } else if (translated) {
+            // The old position relative to the new one, in world cells: x grows
+            // the same way in both, board y grows DOWN while world y grows UP — a
+            // piece that moved down (dy > 0) visually starts ABOVE its logical
+            // position (+y).
+            const float wdx = (float)-dx;
+            const float wdy = (float)dy;
+            if (m_slide.active) {
+                // Rebase: the new slide starts at the CURRENT visual offset (plus
+                // the step just taken), so chained steps glide instead of
+                // snapping back to the previous step's start.
+                const float e = easeInOut((t - m_slide.t0) / m_slide.dur);
+                m_slide.fromX = m_slide.fromX * (1.0f - e) + wdx;
+                m_slide.fromY = m_slide.fromY * (1.0f - e) + wdy;
+            } else {
+                m_slide.fromX = wdx;
+                m_slide.fromY = wdy;
+            }
+            m_slide.t0 = t;
+            m_slide.dur = slideDuration(s.level);
+            m_slide.active = true;
+        } else {
+            m_slide.active = false;
+        }
+    } else {
+        // A spawn, a game over, or no previous frame: snap (no slide).
+        m_slide.active = false;
+    }
+
+    // Expire the finished slides and compute this frame's offsets.
+    if (m_slide.active) {
+        if (t >= m_slide.t0 + m_slide.dur) {
+            m_slide.active = false;
+        } else {
+            const float e = easeInOut((t - m_slide.t0) / m_slide.dur);
+            m_slideOffX = m_slide.fromX * (1.0f - e);
+            m_slideOffY = m_slide.fromY * (1.0f - e);
+        }
+    }
+    if (m_lockSlide.active && t >= m_lockSlide.t0 + m_lockSlide.dur)
+        m_lockSlide.active = false;
+
+    // Remember this frame for the next one's detection.
+    m_havePrevScene = true;
+    m_prevPieceAlive = alive;
+    m_prevPieceColor = s.pieceColor;
+    if (alive) {
+        for (int i = 0; i < 4; i++) {
+            m_prevPiece[i][0] = s.piece[i].x;
+            m_prevPiece[i][1] = s.piece[i].y;
+        }
+    }
+    if ((int)m_prevGrid.size() != H * W) m_prevGrid.assign(H * W, EMPTY);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            m_prevGrid[y * W + x] = s.grid[y][x];
+    m_prevScore = s.score;
+}
+
 void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow) {
     // Per-axis cell size: the glass is not exactly 1:2 (its aspect ~0.53 vs
     // the board's 0.5), so the gems are slightly wider than tall — accepted
@@ -891,6 +1069,16 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
         return RectF{L.board.x0 + x * cw, L.board.y0 + (H - 1 - y) * ch,
                       L.board.x0 + (x + 1) * cw, L.board.y0 + (H - y) * ch};
     };
+
+    // The visual slide of the falling piece (cosmetic; the model teleports it —
+    // see updatePieceSlide): advance the animation and get this frame's world
+    // offset (the piece's gems, its glow rect/centers — the sparkles ride the
+    // centers). The just-locked piece's landing slide draws below the piece.
+    const float animT = std::chrono::duration<float>(
+        std::chrono::steady_clock::now() - m_glowStart).count();
+    updatePieceSlide(s, animT);
+    const float slOffX = m_slideOffX * cw;
+    const float slOffY = m_slideOffY * ch;
 
     // Locked cells: the golden frame around each fallen brick (m_frameNodes —
     // drawn behind ALL bricks, so adjacent frames merge into one band around
@@ -931,10 +1119,34 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             int px = s.piece[i].x, py = s.piece[i].y;
             if (py >= 0 && py < H && px >= 0 && px < W) {
                 RectF r = cellRect(px, py);
+                // The slide's visual offset (world units; see updatePieceSlide).
+                r.x0 += slOffX; r.x1 += slOffX;
+                r.y0 += slOffY; r.y1 += slOffY;
                 RGB c = m_brickSprite.ok() ? kWhite : kColor[s.piece[i].color];
                 drawBrickCell(m_pieceNodes, r.x0, r.y0, r.x1, r.y1,
                               s.piece[i].color, c, grow);
             }
+        }
+    }
+
+    // The piece that just locked keeps sliding to its landing spot (gravity
+    // lock / hard drop — see updatePieceSlide): its gems interpolate from the
+    // last cells (board rows, y down) down `dist` rows with the same
+    // ease-in-out, over the gems the grid already drew at the landing spot
+    // (they overlap exactly when the slide ends).
+    if (m_lockSlide.active) {
+        const float e = easeInOut((animT - m_lockSlide.t0) / m_lockSlide.dur);
+        for (int i = 0; i < 4; i++) {
+            const int x = m_lockSlide.cells[i][0];
+            const float rowY = (float)m_lockSlide.cells[i][1]
+                               + (float)m_lockSlide.dist * e;
+            RectF r{L.board.x0 + x * cw,
+                     L.board.y0 + (H - 1.0f - rowY) * ch,
+                     L.board.x0 + (x + 1.0f) * cw,
+                     L.board.y0 + (H - rowY) * ch};
+            RGB c = m_brickSprite.ok() ? kWhite : kColor[m_lockSlide.type];
+            drawBrickCell(m_pieceNodes, r.x0, r.y0, r.x1, r.y1,
+                           m_lockSlide.type, c, grow);
         }
     }
 
@@ -969,7 +1181,10 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
             float x0 = 0.0f, x1 = 0.0f, y0 = 0.0f, y1 = 0.0f;
             for (size_t i = 0; i < cells.size(); i++) {
                 RectF r = cellRect(cells[i].first, cells[i].second);
-                g.centers.emplace_back((r.x0 + r.x1) * 0.5f, (r.y0 + r.y1) * 0.5f);
+                // The slide's visual offset: the halo (and the sparkles riding
+                // the centers) follow the piece while it slides.
+                g.centers.emplace_back((r.x0 + r.x1) * 0.5f + slOffX,
+                                          (r.y0 + r.y1) * 0.5f + slOffY);
                 if (i == 0) { x0 = r.x0; x1 = r.x1; y0 = r.y0; y1 = r.y1; }
                 else {
                     x0 = std::min(x0, r.x0);
@@ -979,7 +1194,8 @@ void Renderer::buildScene(const Layout& L, const TetrisBackend::Snapshot& s, flo
                 }
             }
             if (!m_glowPieceSprite.mask() || cells.empty()) return;
-            g.rect = RectF{x0 - infX, y0 - infY, x1 + infX, y1 + infY};
+            g.rect = RectF{x0 - infX + slOffX, y0 - infY + slOffY,
+                             x1 + infX + slOffX, y1 + infY + slOffY};
             g.natW = cw * kGlowSpan / kSvgW;  // one glow box (the sparkles' 100%)
             g.natH = ch * kGlowSpan / kSvgH;
             g.valid = true;

@@ -396,6 +396,10 @@ double TetrisBackend::repeatIntervalMs(Key k, int level) {
     return k == Key::RotateCW ? dt / ROTATION_FREQ : dt;
 }
 
+int TetrisBackend::gravityIntervalMs(int level) {
+    return gravityIntervalFor(level);
+}
+
 void TetrisBackend::update(double dtSeconds) { m_impl->update(dtSeconds); }
 TetrisBackend::Snapshot TetrisBackend::state() const { return m_impl->state(); }
 bool TetrisBackend::quitRequested() const { return m_impl->quitRequested(); }

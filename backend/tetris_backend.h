@@ -78,6 +78,12 @@ public:
     // 75% of the movement frequency, i.e. every DT/0.75 (slower).
     static double repeatIntervalMs(Key k, int level);
 
+    // The gravity interval (ms per row) at a given level — the per-row fall
+    // time. A pure query (the model's gravity itself is unchanged): the
+    // frontend derives the visual slide timing of the falling piece from it
+    // (the slide lasts a quarter of the per-row time).
+    static int gravityIntervalMs(int level);
+
     // Advance the game by dt seconds (drives piece gravity).
     void update(double dtSeconds);
 
