@@ -2,15 +2,17 @@
 //  Renderer — the game's platform-agnostic Skia renderer.
 //  ---------------------------------------------------------------------------
 //  Immediate-mode drawing on a per-frame SkSurface (Ganesh): one canvas
-//  clear, then the scene's quads (field artwork, brick gems, font-atlas
-//  text/HUD) as drawRects with a per-quad UV-mapped shader. All drawing is
-//  derived from the TetrisBackend::Snapshot — this class knows nothing
-//  about game rules.
+//  clear, then the scene's Nodes (field artwork, brick gems, font-atlas
+//  text/HUD) as textured drawImageRects — every Node binds a Sprite
+//  (the prepared texture cache + timeline, sprite.h) and carries the
+//  position/modifiers to draw it with. All drawing is derived from the
+//  TetrisBackend::Snapshot — this class knows nothing about game rules.
 //
 //  This header (and frontend/renderer.cpp) owns everything that is identical
-//  on every platform: the scene construction (board, pieces, HUD), the quad
-//  format, the textures (field artwork, the brick/frame SVG raster cache,
-//  font atlas), the per-frame draw flow, and the layout.
+//  on every platform: the scene construction (board, pieces, HUD), the
+//  sprite caches (font atlas, field artwork, the brick/frame SVG raster cache,
+//  the digit textures, the glow/sparkle effects), the per-frame draw flow, and
+//  the layout.
 //
 //  The platform side — the GrDirectContext for the platform's backend
 //  (Vulkan / GL-on-ANGLE / Metal), the render surface (the offscreen image,
@@ -50,42 +52,16 @@
 #include <chrono>
 
 #include <SkCanvas.h>
-#include <modules/svg/include/SkSVGDOM.h>
 
-#include "font.h"
+#include "sprite.h"
 #include "tetris_backend.h"
 #include <include/gpu/ganesh/GrDirectContext.h>
 namespace purist::graphics::skia { class SkiaOverlay; }  // full header in renderer.cpp
 
-class SkSVGDOM;  // Skia's parsed SVG document (the brick/frame sources; the
-                 // full header is only needed in renderer.cpp).
-
 namespace tetris::frontend {
-
-// A linear color (the scene palette and the text colors).
-struct RGB { float r, g, b; };
-// One scene quad: a rect in world coordinates (y up) textured with a rect
-// of the atlas (v down, v0 = top), modulated by an r,g,b color.
-struct Quad {
-    float x0, y0, x1, y1, u0, v0, u1, v1, r, g, b;
-    // Brick quads only: the index into the rasterized brick-texture cache
-    // (m_brickImgs — one texture per piece color; the brick/frame quads use
-    // the full texture, u/v = 0..1, so this picks WHICH image, not a
-    // sub-rect). -1 for the field/text quads (their image is fixed per pass).
-    int tex = -1;
-    // Alpha modulation of the quad's color (0..1, default 1 = opaque). Only
-    // the glow-mask quads use it (the per-frame fire-like flicker).
-    float a = 1.0f;
-    // In-place mirrors of the sampled texture (about the quad's center axes;
-    // the rect maps onto itself, so the image stays put). Only the sparkle
-    // quads use them (the sparklemasks' random horizontal/vertical flip).
-    bool flipX = false, flipY = false;
-};
 
 // A rectangle in field.png pixel coordinates (top-left origin, y down).
 struct ImageRect { int x0, y0, x1, y1; };
-// A rectangle in world coordinates (y up).
-struct RectF { float x0, y0, x1, y1; };
 
 // The per-frame layout in world space: the board rect (aligned with the
 // "glass" of field.png, the dark-brick background) and the HUD value slots
@@ -182,120 +158,122 @@ public:
     void requestScreenShot(const char* path);
 
 private:
-    // The common texture setup (called from init()): the font
-    // atlas, the field artwork, the brick/frame SVG raster cache and the
-    // digit textures — all uploaded through gr().
+    // Build the common textures on gr() (the overlay's context): every
+    // sprite loads its own cache (the font atlas, the field artwork, the
+    // brick/frame/glow SVG caches, the digit textures), then rasterizeBricks
+    // pre-renders the SVG textures at the fullscreen reference size.
     bool initTextures();
 
     // --- scene construction (all from the Snapshot; defined in renderer.cpp)
-    // Append a textured quad to v: (x0,y0)-(x1,y1) in world (y up), uv the
-    // atlas rect (v down), r,g,b the modulation color, grow the per-side
-    // inflation in world units (see kSolidGrowPx), t the brick piece id
-    // (brick gems only; -1 otherwise).
-    void addQuad(std::vector<Quad>& v, float x0, float y0, float x1, float y1,
-                 const UVRect& uv, float r, float g, float b, float grow = 0.0f,
-                 int t = -1);
-    void drawText(std::vector<Quad>& v, float x, float y, const std::string& s,
+    // Build the scene: the golden frames (around the locked cells + the ghost
+    // shadow) go into m_frameNodes, the locked cells' gems into m_brickNodes,
+    // the NEXT preview's gems into m_nextNodes and the falling piece's into
+    // m_pieceNodes (both over the glow masks); HUD text and overlays into
+    // m_nodes. Also maintains the glow sprites (m_glowPieceSprite /
+    // m_glowNextSprite — the per-shape halo masks, GlowSprite::updateMask) and
+    // their glow shapes (the world rects the masks map to).
+    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow);
+    // The per-frame layout (board + HUD slots) in world space. The board is
+    // the "glass" of field.png mapped through the artwork's contain-fit
+    // screen rect into world; without the artwork, the old fixed layout.
+    Layout computeLayout(uint32_t pw, uint32_t ph) const;
+    // Append the field background node (contain-fit to the window, centered)
+    // in world space.
+    void drawField(std::vector<Node>& v, uint32_t pw, uint32_t ph);
+    // Append the scene's text/HUD nodes (the font atlas glyphs) — the overlay
+    // texts and the dot-matrix fallback values.
+    void drawText(std::vector<Node>& v, float x, float y, const std::string& s,
                   const RGB& c, float cell = 1.0f);
-    // Append one tetromino cell as a brick gem into dst: the brick SVG
-    // texture of color index t (or a solid-color quad from the font atlas
-    // when the brick SVGs are missing), tinted by c. x0,y0 = cell
+    // Append one tetromino cell as a brick gem into dst: the brick SVG texture
+    // of color index t (or a solid-color node from the font atlas when the
+    // brick SVGs are missing), tinted by c. x0,y0 = cell
     // bottom-left, x1,y1 = top-right (world, y up).
-    void drawBrickCell(std::vector<Quad>& dst, float x0, float y0, float x1, float y1,
-                       int t, const RGB& c, float grow = 0.0f);
+    void drawBrickCell(std::vector<Node>& dst, float x0, float y0, float x1, float y1,
+                        int t, const RGB& c, float grow = 0.0f);
     // Append one golden frame (res/brick-frame.svg) into dst over the cell
     // rect (x0,y0 = bottom-left, x1,y1 = top-right, world, y up), untinted
     // and NOT inflated (the frame edges must stay aligned with the cell
     // grid). A no-op when the frame texture is unavailable.
-    void drawFrameCell(std::vector<Quad>& dst, float x0, float y0, float x1, float y1);
+    void drawFrameCell(std::vector<Node>& dst, float x0, float y0, float x1, float y1);
     // Append the NEXT preview: the 4x4 box with bottom-left (bx,by) and cell
-    // size `cell`, built from brick gems into m_nextQuads (drawn over the
-    // NEXT glow mask; solid-color quads from the font atlas when the brick
-    // SVGs are missing).
+    // size `cell`, built from brick gems into m_nextNodes (drawn over the NEXT
+    // glow mask; solid-color nodes from the font atlas when the brick SVGs
+    // are missing).
     void drawNext(const TetrisBackend::Cell cells[4], float bx, float by,
                   float cell, float grow = 0.0f);
     // Append a numeric value in its panel slot: the golden digits of
-    // res/digits.svg (into m_digitQuads), falling back to the dot-matrix font
+    // res/digits.svg (into m_digitNodes), falling back to the dot-matrix font
     // (into v) when the font file is missing. All HUD values share the digit
     // height `fixedH` (world units, the LEVEL slot's size — buildScene passes
     // it), width-capped so long values shrink instead of overflowing, and are
     // centered on the slot — the artwork's painted value area — so the values
     // stay aligned with the background at any window size; dropFrac nudges the
     // value down (screen-down = -y) by that fraction of the drawn height.
-    void drawValue(std::vector<Quad>& v, const RectF& slot, int value, int maxDigits,
+    void drawValue(std::vector<Node>& v, const RectF& slot, int value, int maxDigits,
                    float fixedH, float dropFrac = 0.0f);
-    void drawOverlay(std::vector<Quad>& v, const Layout& L, const std::string& head,
+    void drawOverlay(std::vector<Node>& v, const Layout& L, const std::string& head,
                      const std::string& sub, float grow = 0.0f);
-    // Build the scene: the golden frames (around the locked cells + the ghost
-    // shadow) go into m_frameQuads, drawn behind all bricks; the locked
-    // cells' gems into m_brickQuads, the NEXT preview's gems into m_nextQuads
-    // and the falling piece's into m_pieceQuads (both over the glow masks);
-    // HUD text and overlays into m_quads. Also maintains the glow masks
-    // (m_glowPiece / m_glowNext) for the falling piece and the NEXT preview.
-    void buildScene(const Layout& L, const TetrisBackend::Snapshot& s, float grow);
-    // Draw one scene quad into the canvas (the world CTM is already
-    // concatenated): the per-quad UV rect maps the quad's (grown) rect to the
-    // texture rect, the paint color modulates the premultiplied texture — the
-    // same composition as the old bgfx shader (premultiplied texture * vertex
-    // color, src-over over the opaque clear). The quad's alpha (q.a) scales
-    // the paint's alpha. constraint defaults to strict (never sample outside
-    // src — required for glyph atlases — but it drops mipmaps); pass kFast
-    // for full-rect draws of a mipmapped image. blend defaults to src-over;
-    // pass kPlus for the glow stack, whose layers SUM (premultiplied src +
-    // dst, each channel clamped at 255 — overflow burns to white).
-    void drawQuad(SkCanvas* canvas, const Quad& q, SkImage* tex,
-                  SkSamplingOptions sampling,
-                  SkCanvas::SrcRectConstraint constraint =
-                      SkCanvas::kStrict_SrcRectConstraint,
-                  SkBlendMode blend = SkBlendMode::kSrcOver);
-    // The per-frame layout (board + HUD slots) in world space. The board is
-    // the "glass" of field.png mapped through the artwork's contain-fit
-    // screen rect into world; without the artwork, the old fixed layout.
-    Layout computeLayout(uint32_t pw, uint32_t ph) const;
-    // Load res/field.png (next to the executable) into a texture.
-    // A failure is non-fatal: the game renders without the background.
-    void loadFieldImage();
-    // Parse the seven res/brick-<color>.svg and res/brick-frame.svg into
-    // SkSVGDOMs (once, at init). A missing brick SVG is non-fatal: the
-    // pieces render as solid-color quads instead; a missing frame SVG only
-    // drops the frames (the ghost falls back to the dimmed gem).
-    void loadBricks();
-    // Parse res/digits.svg (the golden digit font) and resolve, per digit,
-    // the id of its top-level layer (the whole digit: shadow, top shade and
-    // the golden bevel), then pre-render the digits into fixed 256x256
-    // mipmapped textures (rasterizeDigits, once — no re-rasterization on
-    // resize). Non-fatal: a missing file or a missing digit layer falls the
-    // values back to the dot-matrix font (m_digitsOk).
-    void loadDigits();
-    // Pre-render the parsed digit layers into fixed kDigitTexSize x
-    // kDigitTexSize textures (the tone curve baked in pixel-wise, uploaded
-    // with a mip chain). The ten digits rasterize concurrently on worker
-    // threads (the parsed DOM is read-only for rendering): the SVG's blur
-    // filters cost ~150 ms per digit at this size, and sequentially they
-    // stalled the startup path. Called once from loadDigits at init — the
-    // digit textures are size-independent, so a window resize never
-    // re-renders the digits' SVG.
-    void rasterizeDigits();
     // Rasterize the parsed SVG DOMs ONCE (at init) into textures sized for
     // the game window zoomed to the FULL SCREEN (the primary monitor's
-    // size), each dimension rounded UP to the next power of two and uploaded
-    // with a mip chain: the textures are size-independent, so no window
-    // resize ever re-renders an SVG — smaller windows would sample the
-    // reduced (lower) mip levels on a backend where mip-filtered sampling
-    // is safe (on ANGLE/D3D11 every pass but the field draws bilinearly —
-    // see the render() pass notes); a larger window magnifies the base
-    // level (still smooth, no re-render). Sets m_refPxPerUnit (the
-    // same reference scale the glow masks compose at). Called from init().
+    // size), each brick/frame dimension rounded UP to the next power of two
+    // and uploaded with a mip chain: the textures are size-independent, so
+    // no window resize ever re-renders an SVG. Also sets m_refPxPerUnit (the
+    // same reference scale the glow masks compose at) and delegates the
+    // rasterization to the brick/frame/glow/sparkle sprites. Called from
+    // initTextures().
     void rasterizeBricks();
-    // One glowing shape (the falling piece / the NEXT preview): the cells
-    // (grid coords, y down — the rebuild key), the composited glow-mask
-    // texture (updateGlowMask), and the world rect (y up) the mask maps to:
-    // the cells' bbox inflated by the glow box's overhang past the cells.
+    // Spawn one wave of sparkles into the ring pool (m_sparkles, `pool`
+    // slots, cursor m_sparkleSpawned advanced per sparkle): one sparkle under
+    // EACH cube of each live glow shape (the falling piece's / the NEXT preview's
+    // per-cell centers), each with a random mask (0..2) and mirror, tagged with
+    // the shape and cell it rides. A wave with no live cube
+    // spawns nothing. The sparkle's scale/opacity animation is the
+    // SparkleSprite's timeline (frameAt) — this only places the spawn data.
+    void spawnSparkleWave(float t, size_t pool);
+
+    // --- state ---------------------------------------------------------------
+    bool ok = false;
+
+    // The libpurist Vulkan Skia overlay (owned by the contents-handler
+    // adapter; this class keeps a reference): its GrDirectContext drives
+    // texture creation, its scene surface is the screenshot source.
+    sk_sp<GrDirectContext> m_gr;
+    std::shared_ptr<purist::graphics::skia::SkiaOverlay> m_overlay;
+
+    // The GrDirectContext the textures are created with: the overlay's.
+    GrDirectContext* gr() const { return m_gr.get(); }
+
+    // Frame scene assembly: one Node vector per draw pass (the passes use
+    // different sprites/images — the draw order is the order renderScene
+    // touches them). Text/HUD (font atlas), the golden frames (frame SVG
+    // texture), the brick gems (per-color SVG textures — locked cells,
+    // NEXT preview, falling piece) and the golden HUD digits.
+    std::vector<Node> m_nodes;
+    std::vector<Node> m_frameNodes;
+    std::vector<Node> m_brickNodes;
+    std::vector<Node> m_nextNodes;
+    std::vector<Node> m_ghostNodes;
+    std::vector<Node> m_pieceNodes;
+    std::vector<Node> m_digitNodes;
+    // The sprite caches (loaded once at init, released on shutdown): the
+    // font atlas, the field artwork, the brick gems, the golden frame, the
+    // golden digits, the two glow halos (the falling piece's board-sized box
+    // and the NEXT preview's smaller one) and the three sparklemasks.
+    FontAtlasSprite m_fontSprite;
+    FieldSprite m_fieldSprite;
+    BrickSprite m_brickSprite;
+    FrameSprite m_frameSprite;
+    DigitSprite m_digitSprite;
+    GlowSprite m_glowPieceSprite, m_glowNextSprite;
+    SparkleSprite m_sparkleSprite;
+
+    // One glowing shape (the falling piece / the NEXT preview): the world
+    // rect (y up) the shape's glow mask maps to (the cells' bbox inflated by
+    // the glow box's overhang past the cells) and the shape's metadata. The
+    // mask itself (and its cell rebuild key) lives in the shape's GlowSprite.
     // valid = there is something to draw this frame (the piece exists and
     // has in-bounds cells / the NEXT preview has cells).
     struct GlowShape {
-        std::vector<std::pair<int, int>> cells;
-        sk_sp<SkImage> mask;
         RectF rect{};
         bool valid = false;
         // The shape's natural mask size in world units (one glow box: cell x
@@ -311,131 +289,21 @@ private:
     // additively under one cube of the shape it spawned from (the falling
     // piece's or the NEXT preview's), riding along with that cube while the
     // shape lives (its center is refreshed from the shape's per-cell centers
-    // every frame), scaling up exponentially (kSparkleScaleMax - B*exp(-A*t))
-    // while its opacity decays exponentially, for kSparkleLife seconds. Once
-    // the shape is gone (the piece locked) the sparkle keeps its last spot
-    // and finishes its life there.
+    // every frame), for kSparkleLife seconds (the scale/opacity animation is the
+    // SparkleSprite's timeline). Once the shape is gone (the piece locked) the
+    // sparkle keeps its last spot and finishes its life there.
     struct Sparkle {
         bool active = false;
         int mask = 0;                     // sparklemask index (0..2)
         int shape = 0;                    // 0: the falling piece, 1: NEXT
         int cell = 0;                     // the shape's cell index (centers[])
         float cx = 0.0f, cy = 0.0f;       // center, world units — follows the
-                                          // cell; kept at its last value once
-                                          // the shape is gone
+                                           // cell; kept at its last value once
+                                           // the shape is gone
         float natW = 0.0f, natH = 0.0f;   // natural size, world units (100%)
         bool flipX = false, flipY = false;  // random mirror
         float birth = 0.0f;               // s on the glow timeline (m_glowStart)
     };
-    // Spawn one wave of sparkles into the ring pool (m_sparkles, `pool`
-    // slots, cursor m_sparkleSpawned advanced per sparkle): one sparkle under
-    // EACH cube of each live glow shape (the falling piece's / the NEXT
-    // preview's per-cell centers), each with a random mask (0..2) and mirror,
-    // tagged with the shape and cell it rides. A wave with no live cube
-    // spawns nothing.
-    void spawnSparkleWave(float t, size_t pool);
-    // (Re)build one glow mask (g) from the shape's cells (grid coords; the
-    // rebuild key — when the cells are unchanged the cached mask is kept):
-    // the union of the per-cell glow boxes (res/brick-glowing.svg, bigger
-    // than the cell, centers aligned), additively composited (kPlus) — the
-    // overlapping glows merge into a maximum color, so the mask is white
-    // inside the shape and yellow-to-transparent at its edges. The mask
-    // texture spans the union of the glow boxes: (nx-1)*cw + boxW wide.
-    // cw/ch are the cell sizes in world units, pxPerUnit the world-to-pixel
-    // scale, box the glow box texture to composite (m_glowBoxImg for board
-    // cells, m_glowBoxImgNext for the smaller NEXT preview cells — the halo
-    // must scale with the cells it glows).
-    void updateGlowMask(GlowShape& g, const std::vector<std::pair<int, int>>& cells,
-                        float cw, float ch, float pxPerUnit, const SkImage* box);
-    // Append the field background quad (contain-fit to the window, centered)
-    // in world space. The window center maps to world (13,13) with
-    // min(pw,ph)/26 px per world unit (the world CTM in render()), so the
-    // screen-space image rectangle converts to world by dividing by that
-    // scale.
-    void drawField(std::vector<Quad>& v, uint32_t pw, uint32_t ph);
-
-    // --- state ---------------------------------------------------------------
-    bool ok = false;
-
-    // The libpurist Vulkan Skia overlay (owned by the contents-handler
-    // adapter; this class keeps a reference): its GrDirectContext drives
-    // texture creation, its scene surface is the screenshot source.
-    sk_sp<GrDirectContext> m_gr;
-    std::shared_ptr<purist::graphics::skia::SkiaOverlay> m_overlay;
-
-    // The GrDirectContext the textures are created with: the overlay's.
-    GrDirectContext* gr() const { return m_gr.get(); }
-
-    // Frame scene assembly: text/HUD (font atlas), the golden frames
-    // (frame SVG texture), and the brick gems (per-color SVG textures —
-    // locked cells, NEXT preview, falling piece); the passes use different
-    // images.
-    std::vector<Quad> m_quads;
-    std::vector<Quad> m_frameQuads;
-    std::vector<Quad> m_brickQuads;
-    std::vector<Quad> m_nextQuads;
-    std::vector<Quad> m_ghostQuads;
-    std::vector<Quad> m_pieceQuads;
-    // Font atlas (built at init, 128x72, the 5x7 glyphs + the white strip).
-    sk_sp<SkImage> m_fontAtlas;
-    // Field background (res/field.png), drawn under the scene; null when the
-    // image could not be loaded.
-    sk_sp<SkImage> m_fieldTex;
-    uint32_t fieldW = 0, fieldH = 0;
-    // The parsed brick/frame SVGs (loadBricks, once at init) and their
-    // rasterized textures (rasterizeBricks, once at init at the fullscreen
-    // reference size, mipmapped). m_brickImgs is indexed by piece color
-    // (0..6); m_frameImg is the golden frame. Null when the SVGs could not
-    // be loaded (the pieces then render as solid-color quads from the font
-    // atlas, and the ghost as the dimmed gem).
-    std::vector<sk_sp<SkSVGDOM>> m_svgDoms;
-    sk_sp<SkSVGDOM> m_frameDom;
-    std::vector<sk_sp<SkImage>> m_brickImgs;
-    sk_sp<SkImage> m_frameImg;
-    bool m_bricksOk = false;
-    bool m_frameOk = false;
-    // The golden digit font (res/digits.svg): every digit is a full-artboard
-    // top-level layer holding the entire digit. loadDigits parses the DOM,
-    // resolves each layer's id from the file text, and pre-renders the
-    // digits ONCE (rasterizeDigits) into fixed 256x256 textures — the whole
-    // artboard mapped onto the square, the per-channel tone curve
-    // kDigitToneR/G/B baked in pixel-wise, uploaded with a mip chain and
-    // sampled trilinearly. The textures are size-independent: a window
-    // resize NEVER re-renders the digits' SVG (the old per-resize
-    // rasterization was the slow path).
-    // drawValue draws the values from these (m_digitQuads); a missing file
-    // falls back to the dot-matrix font.
-    sk_sp<SkSVGDOM> m_digitsDom;
-    std::vector<std::string> m_digitLayerIds;  // per digit 0..9
-    std::vector<sk_sp<SkImage>> m_digitImgs;
-    bool m_digitsOk = false;
-    std::vector<Quad> m_digitQuads;
-    // The glow box (res/brick-glowing.svg, 300x300 viewBox — its gem matches
-    // the 220x219 brick art, centered, with the blurred halo extending past
-    // it): only the "Firebase 0" layer of the file is rasterized (renderNode),
-    // into m_glowBoxImg at the fullscreen reference cell size (with a margin
-    // so the blur tails are not clipped), and composited into the per-shape
-    // glow masks. It stays a raster image on purpose: it is the COMPOSITION
-    // source of the masks (updateGlowMask draws it into a raster surface),
-    // never drawn on the GPU directly. Optional: a missing glow SVG only
-    // drops the glow (the pieces render as before).
-    sk_sp<SkSVGDOM> m_glowDom;
-    sk_sp<SkImage> m_glowBoxImg;
-    // The same glow box rasterized at the NEXT preview's cell size (smaller
-    // than a board cell): the NEXT halo must be proportionally smaller than
-    // the board's, so it gets its own box texture.
-    sk_sp<SkImage> m_glowBoxImgNext;
-    bool m_glowOk = false;
-    // The sparklemasks: each "Firebase N" + "Sparkles N" layer pair
-    // (N = 1..3) of res/brick-glowing.svg rasterized into ONE cached image
-    // (same box mapping as m_glowBoxImg; pre-rendered once at init,
-    // mipmapped — drawn directly on the GPU). The
-    // pairs' content fills the box (centered), so a sparkle drawn centered on
-    // a cube's center pops under that cube as-is. The popping sparkle effect
-    // (below) draws them additively over the glow areas — the flame effect's
-    // upgrade. The NEXT preview draws the same textures scaled down, so one
-    // board-sized set serves both.
-    std::vector<sk_sp<SkImage>> m_sparkleImgs;
     // The live sparkle instances: a ring pool of ceil(kSparkleLife /
     // kSparklePeriod) waves (4 with the defaults) of up to kMaxSparklePoints
     // sparkles each (32 slots with the defaults) — once the pool is full the
@@ -449,19 +317,20 @@ private:
     // Waves spawned so far (the pacing counter: a wave is due whenever
     // floor(elapsed / kSparklePeriod) exceeds it).
     uint32_t m_sparkleWaves = 0;
-    // The falling piece's and the NEXT preview's glow masks (updated in
-    // buildScene, drawn in render() over the frames, under the gems).
+    // The falling piece's and the NEXT preview's glow shapes (updated in
+    // buildScene, drawn in renderScene's glow pass over the frames, under
+    // the gems — the halos themselves live in the glow sprites).
     GlowShape m_glowPiece, m_glowNext;
     // The flicker's time base (set at init; the glow opacity is a function of
-    // the elapsed time — see glowFlicker).
+    // the elapsed time — see GlowSprite::frameAt).
     std::chrono::steady_clock::time_point m_glowStart = std::chrono::steady_clock::now();
 
     // The world-to-pixel scale of the fullscreen reference (the primary
     // monitor's min dimension / 26), set by rasterizeBricks at init: every
     // SVG texture is pre-rendered for that scale (each dimension rounded up
-    // to a power of two, uploaded with a mip chain), and the glow masks
-    // compose at it too — so neither the textures nor the masks depend on
-    // the window size, and a resize never re-renders anything.
+    // to a power of two, uploaded with a mip chain), and the glow masks compose
+    // at it too — so neither the textures nor the masks depend on the window
+    // size, and a resize never re-renders anything.
     float m_refPxPerUnit = 0.0f;
 };
 

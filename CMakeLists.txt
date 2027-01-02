@@ -170,9 +170,10 @@ target_include_directories(tetrisback PUBLIC
 # ----------------------------------------------------------------------------
 add_library(tetrisfront STATIC
     frontend/renderer.cpp
+    frontend/sprite.cpp
     frontend/tetris_frontend.cpp)
 target_include_directories(tetrisfront PUBLIC
-    ${PROJECT_SOURCE_DIR}/frontend # font.h, renderer.h
+    ${PROJECT_SOURCE_DIR}/frontend # font.h, renderer.h, sprite.h
     ${PROJECT_SOURCE_DIR}/backend) # tetris_backend.h
 # The frontend IS the libpurist contents handler (TetrisFrontend): the
 # Skia handler headers come in through tetris_frontend.h.
